@@ -1,0 +1,525 @@
+#!/usr/bin/env -S node --
+/**
+ * Local-Agent-Kit POSIX CLI (`Linux` / `macOS`, or `WSL2` on Windows).
+ *
+ * Subcommands:
+ *   doctor [--env-file <path>]
+ *   print-ccr-config [--module-path <path>]
+ *   vllm-bridge [args...]
+ *   telegram-bridge [--transport standalone|hermes] [args...]
+ *   install-systemd [--target-dir <dir>] [--env-file <path>] [--dry-run]
+ *   selftest
+ */
+
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PKG_ROOT = path.resolve(__dirname, "..");
+const VERSION = "1.0.0";
+
+function failUsage(message) {
+  process.stderr.write(`[local-agent-kit] error: ${message}\n`);
+  process.exit(2);
+}
+
+function failRuntime(message, code = 1) {
+  process.stderr.write(`[local-agent-kit] ${message}\n`);
+  process.exit(code);
+}
+
+function checkPosixAndNode() {
+  const platform = process.env.LOCAL_AGENT_KIT_TEST_PLATFORM || process.platform;
+  if (platform === "win32") {
+    failUsage(
+      "Native Windows (win32) is not supported because local-agent-kit relies on POSIX fcntl locks and process groups. Please run inside WSL2 (Ubuntu/Debian on Windows Subsystem for Linux)."
+    );
+  }
+
+  const rawNodeVer = process.env.LOCAL_AGENT_KIT_TEST_NODE_VERSION || process.versions.node;
+  const major = Number(String(rawNodeVer).split(".")[0]);
+  if (!Number.isInteger(major) || major < 20) {
+    failUsage(`Node.js >= 20 is required (detected ${rawNodeVer}). Upgrade Node.js to v20 LTS or newer.`);
+  }
+  return rawNodeVer;
+}
+
+function parseVersionTuple(verStr) {
+  const parts = String(verStr)
+    .trim()
+    .split(".")
+    .map((x) => Number(x));
+  if (parts.length < 2 || parts.slice(0, 2).some((n) => !Number.isInteger(n) || n < 0)) {
+    return null;
+  }
+  return [parts[0], parts[1]];
+}
+
+function ensurePython310() {
+  const overrideVer = process.env.LOCAL_AGENT_KIT_TEST_PYTHON_VERSION;
+  if (overrideVer) {
+    const tup = parseVersionTuple(overrideVer);
+    if (!tup || tup[0] < 3 || (tup[0] === 3 && tup[1] < 10)) {
+      failUsage(`Python >= 3.10 is required (detected ${overrideVer}).`);
+    }
+  }
+
+  const pyCandidate = process.env.LOCAL_AGENT_KIT_PYTHON || "python3";
+  const probe = spawnSync(
+    pyCandidate,
+    ["-B", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}'); print(sys.executable)"],
+    {
+      encoding: "utf8",
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+    }
+  );
+  if (probe.error || probe.status !== 0) {
+    failUsage(`Python >= 3.10 is required, but '${pyCandidate}' could not be executed.`);
+  }
+  const lines = probe.stdout.trim().split(/\r?\n/);
+  const verStr = overrideVer || lines[0] || "";
+  const pyExec = lines[1] || pyCandidate;
+  const tup = parseVersionTuple(verStr);
+  if (!tup || tup[0] < 3 || (tup[0] === 3 && tup[1] < 10)) {
+    failUsage(`Python >= 3.10 is required (detected ${verStr}).`);
+  }
+  return { pythonBin: pyExec, pythonVersion: verStr };
+}
+
+function findExecutableInPath(binName) {
+  const pathVar = process.env.PATH || "";
+  for (const dir of pathVar.split(path.delimiter)) {
+    if (!dir) continue;
+    const full = path.join(dir, binName);
+    try {
+      fs.accessSync(full, fs.constants.X_OK);
+      const st = fs.statSync(full);
+      if (st.isFile()) return full;
+    } catch {
+      // Ignore inaccessible PATH entries
+    }
+  }
+  return null;
+}
+
+function printHelp() {
+  process.stdout.write(
+    [
+      `local-agent-kit v${VERSION} - Zero-dependency POSIX bridges for local vLLM/Qwen coding agents`,
+      "",
+      "Usage:",
+      "  local-agent-kit <subcommand> [options]",
+      "",
+      "Subcommands:",
+      "  doctor [--env-file <path>]                                  Verify POSIX runtime, Node >= 20, Python >= 3.10, and 0600 env permissions",
+      "  print-ccr-config [--module-path <path>]                     Print CCR v3 (@musistudio/claude-code-router >= 3.0) plugin JSON snippet",
+      "  vllm-bridge [args...]                                       Start HTTP/1.1 canonical-header and model-alias proxy for vLLM",
+      "  telegram-bridge [--transport standalone|hermes] [args...]   Start read-only-first mobile Telegram agent remote",
+      "  install-systemd [--target-dir <dir>] [--env-file <path>] [--dry-run]",
+      "                                                              Render or install systemd --user service units",
+      "  selftest                                                    Run >= 50 offline unit & loopback tests across all 3 modules",
+      "",
+      "Options:",
+      "  -h, --help                                                  Show this help message",
+      "  -v, --version                                               Print package version"
+    ].join("\n") + "\n"
+  );
+}
+
+function runDoctor(args) {
+  let envFile = "";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--env-file" || arg === "--env-path") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) {
+        failUsage(`Missing path argument after ${arg}`);
+      }
+      envFile = next;
+      i += 1;
+    } else if (arg.startsWith("--env-file=")) {
+      envFile = arg.slice("--env-file=".length);
+      if (!envFile) failUsage("Empty path in --env-file");
+    } else if (arg.startsWith("--env-path=")) {
+      envFile = arg.slice("--env-path=".length);
+      if (!envFile) failUsage("Empty path in --env-path");
+    } else {
+      failUsage(`Unknown option for doctor: ${arg}`);
+    }
+  }
+
+  const nodeVer = checkPosixAndNode();
+  const { pythonBin, pythonVersion } = ensurePython310();
+
+  process.stdout.write(`[OK] Platform: ${process.platform} (${process.arch})\n`);
+  process.stdout.write(`[OK] Node.js: v${nodeVer} (>= 20)\n`);
+  process.stdout.write(`[OK] Python: ${pythonVersion} (${pythonBin}, >= 3.10)\n`);
+
+  let hasPermFailure = false;
+  if (envFile) {
+    const resolvedEnv = path.resolve(envFile);
+    if (!fs.existsSync(resolvedEnv)) {
+      process.stderr.write(`[FAIL] env-file does not exist: ${resolvedEnv}\n`);
+      hasPermFailure = true;
+    } else {
+      // Metadata-only stat check: NEVER open or read secret values from --env-file
+      const st = fs.statSync(resolvedEnv);
+      const mode = st.mode & 0o777;
+      const octal = mode.toString(8).padStart(4, "0");
+      if ((mode & 0o077) !== 0 || mode !== 0o600) {
+        process.stderr.write(
+          `[FAIL] env-file permissions are ${octal} on ${resolvedEnv}; expected 0600. Run: chmod 600 ${resolvedEnv}\n`
+        );
+        hasPermFailure = true;
+      } else {
+        process.stdout.write(`[OK] env-file permissions: ${octal} (${resolvedEnv})\n`);
+      }
+    }
+  }
+
+  const agyPath = findExecutableInPath("agy");
+  process.stdout.write(
+    `[INFO] agy CLI (optional): ${agyPath ? `found at ${agyPath}` : "not found in PATH (use openai_local or custom_argv, or install agy)"}\n`
+  );
+
+  const whisperProbe = spawnSync(
+    pythonBin,
+    ["-B", "-c", "import importlib.util; print('yes' if importlib.util.find_spec('faster_whisper') else 'no')"],
+    { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } }
+  );
+  const hasWhisper = whisperProbe.status === 0 && whisperProbe.stdout.trim() === "yes";
+  process.stdout.write(
+    `[INFO] faster_whisper (optional voice STT): ${hasWhisper ? "installed" : 'not installed (install via: python3 -m pip install --user "faster-whisper>=1.0.0")'}\n`
+  );
+
+  if (hasPermFailure) {
+    process.exit(1);
+  }
+}
+
+function runPrintCcrConfig(args) {
+  checkPosixAndNode();
+  let customModulePath = "";
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--module-path") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) failUsage("Missing path after --module-path");
+      customModulePath = path.resolve(next);
+      i += 1;
+    } else if (arg.startsWith("--module-path=")) {
+      customModulePath = path.resolve(arg.slice("--module-path=".length));
+    } else {
+      failUsage(`Unknown option for print-ccr-config: ${arg}`);
+    }
+  }
+
+  const modulePath =
+    customModulePath || path.join(PKG_ROOT, "packages", "ccr-image-cap", "ccr-image-cap.mjs");
+
+  const snippet = {
+    target: "@musistudio/claude-code-router >= 3.0 (@the-next-ai/ai-gateway)",
+    env: {
+      CCR_MAX_IMAGES: "4"
+    },
+    ccrWrapperPlugin: {
+      id: "tool-result-images",
+      enabled: true,
+      surfaces: {
+        apps: false,
+        gateway: true,
+        provider: false
+      },
+      permissions: ["core-gateway-config"]
+    },
+    coreGatewayPlugin: {
+      key: "tool-result-images",
+      enabled: true,
+      modulePath,
+      providerHooks: []
+    }
+  };
+  process.stdout.write(`${JSON.stringify(snippet, null, 2)}\n`);
+}
+
+function runVllmBridge(args) {
+  checkPosixAndNode();
+  const { pythonBin } = ensurePython310();
+  const scriptPath = path.join(PKG_ROOT, "packages", "vllm-bridge", "vllm_bridge.py");
+  const res = spawnSync(pythonBin, ["-B", scriptPath, ...args], {
+    stdio: "inherit",
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+  });
+  process.exit(res.status ?? 1);
+}
+
+function runTelegramBridge(args) {
+  checkPosixAndNode();
+  const { pythonBin } = ensurePython310();
+
+  let transport = "standalone";
+  const forwardArgs = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--transport") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) failUsage("Missing value after --transport (expected standalone or hermes)");
+      transport = next.trim().toLowerCase();
+      i += 1;
+    } else if (arg.startsWith("--transport=")) {
+      transport = arg.slice("--transport=".length).trim().toLowerCase();
+    } else {
+      forwardArgs.push(arg);
+    }
+  }
+
+  if (transport !== "standalone" && transport !== "hermes") {
+    failUsage(`Invalid --transport '${transport}'; expected 'standalone' or 'hermes'.`);
+  }
+
+  const entryScript =
+    transport === "standalone"
+      ? path.join(PKG_ROOT, "packages", "telegram-agent-bridge", "poller.py")
+      : path.join(PKG_ROOT, "packages", "telegram-agent-bridge", "hermes_plugin.py");
+
+  const res = spawnSync(pythonBin, ["-B", entryScript, ...forwardArgs], {
+    stdio: "inherit",
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+  });
+  process.exit(res.status ?? 1);
+}
+
+function runInstallSystemd(args) {
+  checkPosixAndNode();
+  const { pythonBin } = ensurePython310();
+
+  const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  let targetDir = path.join(xdgConfig, "systemd", "user");
+  let envFile = path.join(xdgConfig, "local-agent-kit", "agent-kit.env");
+  let dryRun = false;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--target-dir") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) failUsage("Missing directory path after --target-dir");
+      targetDir = path.resolve(next);
+      i += 1;
+    } else if (arg.startsWith("--target-dir=")) {
+      targetDir = path.resolve(arg.slice("--target-dir=".length));
+    } else if (arg === "--env-file" || arg === "--env-path") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) failUsage(`Missing file path after ${arg}`);
+      envFile = path.resolve(next);
+      i += 1;
+    } else if (arg.startsWith("--env-file=")) {
+      envFile = path.resolve(arg.slice("--env-file=".length));
+    } else if (arg.startsWith("--env-path=")) {
+      envFile = path.resolve(arg.slice("--env-path=".length));
+    } else {
+      failUsage(`Unknown option for install-systemd: ${arg}`);
+    }
+  }
+
+  const units = ["vllm-bridge.service", "telegram-agent-bridge.service"];
+  const rendered = units.map((unitName) => {
+    const tplPath = path.join(PKG_ROOT, "systemd", unitName);
+    const raw = fs.readFileSync(tplPath, "utf8");
+    const content = raw
+      .replaceAll("{{PYTHON_BIN}}", pythonBin)
+      .replaceAll("{{PACKAGE_ROOT}}", PKG_ROOT)
+      .replaceAll("{{ENV_FILE}}", envFile);
+    return { unitName, content };
+  });
+
+  if (dryRun) {
+    for (const item of rendered) {
+      process.stdout.write(`# --- ${item.unitName} ---\n${item.content}\n`);
+    }
+    return;
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  for (const item of rendered) {
+    const outPath = path.join(targetDir, item.unitName);
+    fs.writeFileSync(outPath, item.content, { encoding: "utf8", mode: 0o644 });
+    process.stdout.write(`[OK] Wrote ${outPath}\n`);
+  }
+  process.stdout.write(
+    [
+      "",
+      "Next steps:",
+      `  1. Populate ${envFile} from .env.example and run: chmod 600 ${envFile}`,
+      "  2. Reload user units: systemctl --user daemon-reload",
+      "  3. Enable desired bridge: systemctl --user enable --now vllm-bridge.service"
+    ].join("\n") + "\n"
+  );
+}
+
+function parseNodeTestPassCount(output) {
+  const matches = [...output.matchAll(/ℹ pass (\d+)/g)];
+  if (matches.length > 0) {
+    return Number(matches.at(-1)[1]);
+  }
+  const tapMatches = [...output.matchAll(/^# pass (\d+)$/gm)];
+  if (tapMatches.length > 0) {
+    return Number(tapMatches.at(-1)[1]);
+  }
+  return 0;
+}
+
+function parseUnittestCount(output) {
+  const m = /Ran (\d+) tests? in /m.exec(output);
+  return m ? Number(m[1]) : 0;
+}
+
+function runSelftest(args) {
+  if (args.length > 0) {
+    failUsage(`Unknown arguments for selftest: ${args.join(" ")}`);
+  }
+  checkPosixAndNode();
+  const { pythonBin } = ensurePython310();
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lak-selftest-"));
+  const isoHome = path.join(tmpRoot, "home");
+  const isoXdgConfig = path.join(tmpRoot, "xdg-config");
+  const isoXdgState = path.join(tmpRoot, "xdg-state");
+  const isoCwd = path.join(tmpRoot, "cwd");
+  for (const d of [isoHome, isoXdgConfig, isoXdgState, isoCwd]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+
+  const isoEnv = {
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: isoHome,
+    XDG_CONFIG_HOME: isoXdgConfig,
+    XDG_STATE_HOME: isoXdgState,
+    PYTHONDONTWRITEBYTECODE: "1",
+    LANG: "C.UTF-8"
+  };
+  if (process.env.CCR_AI_GATEWAY_ENTRY) {
+    isoEnv.CCR_AI_GATEWAY_ENTRY = process.env.CCR_AI_GATEWAY_ENTRY;
+  }
+
+  try {
+    // 1. Module: ccr-image-cap (>= 16 tests)
+    const ccrTestDir = path.join(PKG_ROOT, "packages", "ccr-image-cap", "tests");
+    const ccrFiles = ["plugin.test.mjs", "gateway-loopback.test.mjs", "gateway-live.test.mjs"].map((f) =>
+      path.join(ccrTestDir, f)
+    );
+    const ccrRes = spawnSync(process.execPath, ["--test", ...ccrFiles], {
+      cwd: isoCwd,
+      encoding: "utf8",
+      env: isoEnv
+    });
+    if (ccrRes.status !== 0) {
+      process.stderr.write(`${ccrRes.stdout}\n${ccrRes.stderr}\n`);
+      failRuntime("selftest FAILED in ccr-image-cap", 1);
+    }
+    const ccrCount = parseNodeTestPassCount(`${ccrRes.stdout}\n${ccrRes.stderr}`);
+    if (ccrCount < 16) {
+      failRuntime(`selftest expected >= 16 passing ccr-image-cap tests, got ${ccrCount}`, 1);
+    }
+
+    // 2. Module: vllm-bridge (>= 14 tests)
+    const vllmTestDir = path.join(PKG_ROOT, "packages", "vllm-bridge", "tests");
+    const vllmRes = spawnSync(
+      pythonBin,
+      ["-B", "-m", "unittest", "discover", "-s", vllmTestDir, "-p", "test_*.py", "-v"],
+      {
+        cwd: isoCwd,
+        encoding: "utf8",
+        env: isoEnv
+      }
+    );
+    if (vllmRes.status !== 0) {
+      process.stderr.write(`${vllmRes.stdout}\n${vllmRes.stderr}\n`);
+      failRuntime("selftest FAILED in vllm-bridge", 1);
+    }
+    const vllmCount = parseUnittestCount(`${vllmRes.stdout}\n${vllmRes.stderr}`);
+    if (vllmCount < 14) {
+      failRuntime(`selftest expected >= 14 passing vllm-bridge tests, got ${vllmCount}`, 1);
+    }
+
+    // 3. Module: telegram-agent-bridge (>= 20 tests)
+    const tgTestDir = path.join(PKG_ROOT, "packages", "telegram-agent-bridge", "tests");
+    const tgRes = spawnSync(
+      pythonBin,
+      ["-B", "-m", "unittest", "discover", "-s", tgTestDir, "-p", "test_*.py", "-v"],
+      {
+        cwd: isoCwd,
+        encoding: "utf8",
+        env: isoEnv
+      }
+    );
+    if (tgRes.status !== 0) {
+      process.stderr.write(`${tgRes.stdout}\n${tgRes.stderr}\n`);
+      failRuntime("selftest FAILED in telegram-agent-bridge", 1);
+    }
+    const tgCount = parseUnittestCount(`${tgRes.stdout}\n${tgRes.stderr}`);
+    if (tgCount < 20) {
+      failRuntime(`selftest expected >= 20 passing telegram-agent-bridge tests, got ${tgCount}`, 1);
+    }
+
+    const total = ccrCount + vllmCount + tgCount;
+    if (total < 50) {
+      failRuntime(`selftest expected >= 50 total tests, got ${total}`, 1);
+    }
+    process.stdout.write(
+      `selftest: PASS (${total} tests: ccr-image-cap=${ccrCount}, vllm-bridge=${vllmCount}, telegram-agent-bridge=${tgCount})\n`
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
+    checkPosixAndNode();
+    printHelp();
+    return;
+  }
+  if (argv[0] === "--version" || argv[0] === "-v") {
+    checkPosixAndNode();
+    process.stdout.write(`${VERSION}\n`);
+    return;
+  }
+
+  const subcommand = argv[0];
+  const rest = argv.slice(1);
+
+  switch (subcommand) {
+    case "doctor":
+      runDoctor(rest);
+      break;
+    case "print-ccr-config":
+      runPrintCcrConfig(rest);
+      break;
+    case "vllm-bridge":
+      runVllmBridge(rest);
+      break;
+    case "telegram-bridge":
+      runTelegramBridge(rest);
+      break;
+    case "install-systemd":
+      runInstallSystemd(rest);
+      break;
+    case "selftest":
+      runSelftest(rest);
+      break;
+    default:
+      checkPosixAndNode();
+      failUsage(
+        `Unknown subcommand '${subcommand}'. Run 'local-agent-kit --help' for supported subcommands.`
+      );
+  }
+}
+
+main();

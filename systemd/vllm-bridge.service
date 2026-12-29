@@ -1,0 +1,19 @@
+[Unit]
+Description=Local-Agent-Kit HTTP/1.1 canonical-header and model-alias proxy for vLLM
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile={{ENV_FILE}}
+ExecStart={{PYTHON_BIN}} -B {{PACKAGE_ROOT}}/packages/vllm-bridge/vllm_bridge.py
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+MemoryHigh=256M
+MemoryMax=384M
+
+[Install]
+WantedBy=default.target

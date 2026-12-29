@@ -1,0 +1,8 @@
+{
+  "default": "web-app",
+  "workspaces": {
+    "web-app": "/srv/workspaces/web-app",
+    "backend-api": "/srv/workspaces/backend-api",
+    "docs-site": "/srv/workspaces/docs-site"
+  }
+}

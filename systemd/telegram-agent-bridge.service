@@ -1,0 +1,19 @@
+[Unit]
+Description=Local-Agent-Kit read-only-first mobile Telegram coding agent bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile={{ENV_FILE}}
+ExecStart={{PYTHON_BIN}} -B {{PACKAGE_ROOT}}/packages/telegram-agent-bridge/poller.py
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+NoNewPrivileges=true
+MemoryHigh=512M
+MemoryMax=768M
+
+[Install]
+WantedBy=default.target
