@@ -12,15 +12,19 @@ export function createTempWorkspace(prefix = "lak-test-") {
   const home = path.join(root, "home");
   const xdg = path.join(root, "xdg-config");
   const state = path.join(root, "xdg-state");
+  const runtime = path.join(root, "xdg-runtime");
   const cwd = path.join(root, "cwd");
   for (const dir of [home, xdg, state, cwd]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+  fs.mkdirSync(runtime, { recursive: true, mode: 0o700 });
+  fs.chmodSync(runtime, 0o700);
   return {
     root,
     home,
     xdg,
     state,
+    runtime,
     cwd,
     cleanup() {
       fs.rmSync(root, { recursive: true, force: true });
@@ -34,6 +38,7 @@ export function buildIsolatedEnv(ws, extra = {}) {
     HOME: ws.home,
     XDG_CONFIG_HOME: ws.xdg,
     XDG_STATE_HOME: ws.state,
+    XDG_RUNTIME_DIR: ws.runtime,
     PYTHONDONTWRITEBYTECODE: "1",
     LANG: "C.UTF-8"
   };

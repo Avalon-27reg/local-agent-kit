@@ -43,10 +43,46 @@ function assertSafeCliPath(rawValue, label) {
 }
 
 /**
- * Escapes and double-quotes an argument or file path according to systemd.syntax(7):
+ * Formats an absolute file path for systemd `EnvironmentFile=` (`config_parse_unit_env_file`):
+ * systemd does NOT unquote `"`, does NOT run `cunescape`, and does NOT expand `$`/`$$` in `EnvironmentFile=`;
+ * it only expands `%` specifiers (`%%` -> `%`), requires an absolute path, and strips trailing whitespace / continues trailing `\`.
+ */
+export function escapeSystemdEnvironmentFile(rawPath, label = "EnvironmentFile path") {
+  const checked = assertSafeCliPath(rawPath, label);
+  if (checked.startsWith("-") || checked.startsWith('"')) {
+    failUsage(`${label} must not start with '-' or '"': ${checked}`);
+  }
+  if (!path.isAbsolute(checked)) {
+    failUsage(`${label} must be an absolute path: ${checked}`);
+  }
+  if (/[\\\s]$/.test(checked)) {
+    failUsage(`${label} must not end with a backslash or whitespace: ${checked}`);
+  }
+  return checked.replaceAll("%", () => "%%");
+}
+
+/**
+ * Formats the executable binary (`argv[0]`) for systemd `ExecStart=`:
+ * systemd unquotes, runs `cunescape` (`\\`, `\"`), and expands `%` specifiers (`%%`),
+ * but does NOT apply `replace_env_argv` (`$` must NOT be doubled in `argv[0]`).
+ */
+export function escapeSystemdExecBinary(rawPath, label = "ExecStart binary") {
+  const checked = assertSafeCliPath(rawPath, label);
+  if (!path.isAbsolute(checked)) {
+    failUsage(`${label} must be an absolute path: ${checked}`);
+  }
+  const escaped = checked
+    .replaceAll("\\", () => "\\\\")
+    .replaceAll('"', () => '\\"')
+    .replaceAll("%", () => "%%");
+  return `"${escaped}"`;
+}
+
+/**
+ * Formats an argument (`argv[1..]`) for systemd `ExecStart=`:
  * backslash -> `\\`, double-quote -> `\"`, specifier `%` -> `%%`, env `$` -> `$$`.
  */
-export function escapeSystemdQuotedPath(rawPath, label = "systemd path") {
+export function escapeSystemdExecArg(rawPath, label = "ExecStart argument") {
   const checked = assertSafeCliPath(rawPath, label);
   const escaped = checked
     .replaceAll("\\", () => "\\\\")
@@ -55,6 +91,8 @@ export function escapeSystemdQuotedPath(rawPath, label = "systemd path") {
     .replaceAll("$", () => "$$");
   return `"${escaped}"`;
 }
+
+export const escapeSystemdQuotedPath = escapeSystemdExecArg;
 
 function checkPosixAndNode() {
   const platform = process.env.LOCAL_AGENT_KIT_TEST_PLATFORM || process.platform;
@@ -106,7 +144,7 @@ function ensurePython310() {
   }
   const lines = probe.stdout.trim().split(/\r?\n/);
   const verStr = overrideVer || lines[0] || "";
-  const pyExec = lines[1] || pyCandidate;
+  const pyExec = path.isAbsolute(pyCandidate) ? pyCandidate : (lines[1] || pyCandidate);
   const tup = parseVersionTuple(verStr);
   if (!tup || tup[0] < 3 || (tup[0] === 3 && tup[1] < 10)) {
     failUsage(`Python >= 3.10 is required (detected ${verStr}).`);
@@ -357,6 +395,12 @@ function runInstallSystemd(args) {
     } else {
       const parsedEnv = parseEnvPathFlag(arg, args, i);
       if (parsedEnv.matched) {
+        if (parsedEnv.value.startsWith("-") || parsedEnv.value.startsWith('"')) {
+          failUsage(`--env-path must not start with '-' or '"': ${parsedEnv.value}`);
+        }
+        if (/[\\\s]$/.test(parsedEnv.value)) {
+          failUsage(`--env-path must not end with a backslash or whitespace: ${parsedEnv.value}`);
+        }
         envPath = path.resolve(parsedEnv.value);
         i += parsedEnv.advance;
       } else {
@@ -366,8 +410,8 @@ function runInstallSystemd(args) {
   }
 
   assertSafeCliPath(targetDir, "--target-dir");
-  const quotedPython = escapeSystemdQuotedPath(pythonBin, "python executable");
-  const quotedEnv = escapeSystemdQuotedPath(envPath, "--env-path");
+  const quotedPython = escapeSystemdExecBinary(pythonBin, "python executable");
+  const formattedEnv = escapeSystemdEnvironmentFile(envPath, "--env-path");
 
   const unitSpecs = [
     {
@@ -383,11 +427,11 @@ function runInstallSystemd(args) {
   const rendered = unitSpecs.map(({ unitName, scriptPath }) => {
     const tplPath = path.join(PKG_ROOT, "systemd", unitName);
     const raw = fs.readFileSync(tplPath, "utf8");
-    const quotedScript = escapeSystemdQuotedPath(scriptPath, unitName);
+    const quotedScript = escapeSystemdExecArg(scriptPath, unitName);
     const content = raw
       .replaceAll("{{PYTHON_BIN}}", () => quotedPython)
       .replaceAll("{{SCRIPT_PATH}}", () => quotedScript)
-      .replaceAll("{{ENV_FILE}}", () => quotedEnv);
+      .replaceAll("{{ENV_FILE}}", () => formattedEnv);
     return { unitName, content };
   });
 

@@ -76,6 +76,7 @@ test("npm pack tarball enforces strict files whitelist and runs selftest (>= 50 
     "package/packages/telegram-agent-bridge/runner.py",
     "package/packages/telegram-agent-bridge/stt.py",
     "package/packages/telegram-agent-bridge/hermes_plugin.py",
+    "package/packages/telegram-agent-bridge/plugin.yaml",
     "package/packages/telegram-agent-bridge/tests/test_telegram_bridge.py",
     "package/systemd/vllm-bridge.service",
     "package/systemd/telegram-agent-bridge.service",
@@ -127,7 +128,13 @@ test("npm pack tarball enforces strict files whitelist and runs selftest (>= 50 
     }
   );
   assert.equal(drySystemdRes.status, 0, `Unpacked install-systemd --env-path failed: ${drySystemdRes.stderr}`);
-  assert.match(drySystemdRes.stdout, /EnvironmentFile="\/tmp\/nonexistent-future\.env"/);
+  assert.match(drySystemdRes.stdout, /^EnvironmentFile=\/tmp\/nonexistent-future\.env$/m);
+
+  const pluginYamlPath = path.join(pkgRoot, "packages", "telegram-agent-bridge", "plugin.yaml");
+  assert.ok(fs.existsSync(pluginYamlPath), "Missing unpacked plugin.yaml for hermes-agent discovery");
+  const pluginYamlRaw = fs.readFileSync(pluginYamlPath, "utf8");
+  assert.match(pluginYamlRaw, /^name:\s*telegram-agent-bridge\s*$/m);
+  assert.match(pluginYamlRaw, /^version:\s*1\.0\.0\s*$/m);
 
   const missingDoctorRes = spawnSync(
     process.execPath,

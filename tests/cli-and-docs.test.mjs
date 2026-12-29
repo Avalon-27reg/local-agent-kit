@@ -3,6 +3,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, before, test } from "node:test";
+import {
+  escapeSystemdEnvironmentFile,
+  escapeSystemdExecArg,
+  escapeSystemdExecBinary,
+  escapeSystemdQuotedPath
+} from "../bin/local-agent-kit.mjs";
 import { CLI_BIN, REPO_ROOT, buildIsolatedEnv, createTempWorkspace } from "./helpers.mjs";
 
 let ws;
@@ -127,7 +133,7 @@ test("doctor validates regular file type and 0600 permissions on --env-path (inc
   assert.match(linkRes.stderr, /not a regular file/);
 });
 
-test("print-ccr-config emits valid CCR v3 JSON and install-systemd quotes and escapes paths per systemd.syntax(7)", () => {
+test("print-ccr-config emits valid CCR v3 JSON and install-systemd formats EnvironmentFile/ExecStart accurately and passes systemd-analyze verify", () => {
   const ccrRes = runCli(["print-ccr-config"]);
   assert.equal(ccrRes.status, 0, ccrRes.stderr);
   const parsed = JSON.parse(ccrRes.stdout);
@@ -136,18 +142,41 @@ test("print-ccr-config emits valid CCR v3 JSON and install-systemd quotes and es
   assert.ok(parsed.coreGatewayPlugin.modulePath.endsWith("ccr-image-cap.mjs"));
   assert.ok(fs.existsSync(parsed.coreGatewayPlugin.modulePath));
 
+  // Unit-verify all 3 exported systemd formatting functions
+  assert.equal(
+    escapeSystemdEnvironmentFile("/etc/local agent/100%$TOKEN.env"),
+    "/etc/local agent/100%%$TOKEN.env"
+  );
+  assert.equal(
+    escapeSystemdExecBinary('/opt/py dir/100%$py"bin\\0'),
+    '"/opt/py dir/100%%$py\\"bin\\\\0"'
+  );
+  assert.equal(
+    escapeSystemdExecArg('/opt/pkg dir/100%$arg"quote\\back.py'),
+    '"/opt/pkg dir/100%%$$arg\\"quote\\\\back.py"'
+  );
+  assert.equal(escapeSystemdQuotedPath, escapeSystemdExecArg);
+
   const dryRes = runCli(["install-systemd", "--dry-run"]);
   assert.equal(dryRes.status, 0, dryRes.stderr);
   assert.match(dryRes.stdout, /Restart=on-failure/);
   assert.match(dryRes.stdout, /RestartPreventExitStatus=78/);
 
-  // Control characters in paths must exit 2
-  const badNewlineEnv = runCli(["install-systemd", "--dry-run", "--env-path", "/tmp/evil\nExecStart=/bin/sh"]);
-  assert.equal(badNewlineEnv.status, 2);
+  // Control characters, trailing backslash, trailing space, leading quote or leading '-' in EnvironmentFile must exit 2
+  for (const invalidEnvPath of [
+    "/tmp/evil\nExecStart=/bin/sh",
+    "/tmp/trailing-backslash.env\\",
+    "/tmp/trailing-space.env ",
+    '"/tmp/leading-quote.env"',
+    "-/tmp/leading-dash.env"
+  ]) {
+    const badRes = runCli(["install-systemd", "--dry-run", "--env-path", invalidEnvPath]);
+    assert.equal(badRes.status, 2, `Expected exit 2 for --env-path=${JSON.stringify(invalidEnvPath)}`);
+  }
   const badCrTarget = runCli(["install-systemd", "--dry-run", "--target-dir", "/tmp/evil\rdir"]);
   assert.equal(badCrTarget.status, 2);
 
-  // Nonexistent future --env-path works without Node C++ --env-file interception
+  // Nonexistent future --env-path renders unquoted absolute EnvironmentFile=/...
   const unitOutDir = path.join(ws.root, "systemd-user");
   const installRes = runCli([
     "install-systemd",
@@ -161,7 +190,7 @@ test("print-ccr-config emits valid CCR v3 JSON and install-systemd quotes and es
     const unitContent = fs.readFileSync(path.join(unitOutDir, unitName), "utf8");
     assert.match(unitContent, /Restart=on-failure/);
     assert.match(unitContent, /RestartPreventExitStatus=78/);
-    assert.match(unitContent, /^EnvironmentFile="\/etc\/local-agent-kit\/future-bridge\.env"$/m);
+    assert.match(unitContent, /^EnvironmentFile=\/etc\/local-agent-kit\/future-bridge\.env$/m);
     assert.match(unitContent, /^ExecStart="[^"]+" -B "[^"]+\.py"$/m);
 
     const templateRaw = fs.readFileSync(path.join(REPO_ROOT, "systemd", unitName), "utf8");
@@ -169,10 +198,13 @@ test("print-ccr-config emits valid CCR v3 JSON and install-systemd quotes and es
     assert.match(templateRaw, /RestartPreventExitStatus=78/);
   }
 
-  // Verify systemd.syntax(7) escaping for spaces, %, $, ", and \ in both EnvironmentFile= and ExecStart=
+  // Verify spaces, %, and $ across EnvironmentFile=, ExecStart argv[0], and ExecStart argv[2] + live systemd-analyze --user verify
   const specialPkgRoot = path.join(ws.root, "pkg dir%spec$var");
   fs.mkdirSync(path.join(specialPkgRoot, "bin"), { recursive: true });
   fs.mkdirSync(path.join(specialPkgRoot, "systemd"), { recursive: true });
+  fs.mkdirSync(path.join(specialPkgRoot, "packages", "vllm-bridge"), { recursive: true });
+  fs.mkdirSync(path.join(specialPkgRoot, "packages", "telegram-agent-bridge"), { recursive: true });
+
   fs.copyFileSync(CLI_BIN, path.join(specialPkgRoot, "bin", "local-agent-kit.mjs"));
   fs.copyFileSync(
     path.join(REPO_ROOT, "systemd", "vllm-bridge.service"),
@@ -183,29 +215,75 @@ test("print-ccr-config emits valid CCR v3 JSON and install-systemd quotes and es
     path.join(specialPkgRoot, "systemd", "telegram-agent-bridge.service")
   );
 
-  const trickyEnvPath = '/tmp/space dir/100%$TOKEN"quote\\back.env';
-  const specialDry = spawnSync(
+  const vllmStub = path.join(specialPkgRoot, "packages", "vllm-bridge", "vllm_bridge.py");
+  const tgStub = path.join(specialPkgRoot, "packages", "telegram-agent-bridge", "poller.py");
+  fs.writeFileSync(vllmStub, "#!/usr/bin/env python3\n", { encoding: "utf8", mode: 0o755 });
+  fs.writeFileSync(tgStub, "#!/usr/bin/env python3\n", { encoding: "utf8", mode: 0o755 });
+
+  const realPyProbe = spawnSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" });
+  assert.equal(realPyProbe.status, 0);
+  const specialPyBin = path.join(specialPkgRoot, "bin", "py%bin$0");
+  fs.symlinkSync(realPyProbe.stdout.trim(), specialPyBin);
+
+  const trickyEnvPath = path.join(specialPkgRoot, "my%env$file.env");
+  fs.writeFileSync(trickyEnvPath, "VLLM_BRIDGE_PORT=8096\n", { encoding: "utf8", mode: 0o600 });
+
+  const specialUnitOut = path.join(ws.root, "special-units");
+  const specialInstall = spawnSync(
     process.execPath,
-    [path.join(specialPkgRoot, "bin", "local-agent-kit.mjs"), "install-systemd", "--dry-run", "--env-path", trickyEnvPath],
+    [
+      path.join(specialPkgRoot, "bin", "local-agent-kit.mjs"),
+      "install-systemd",
+      "--target-dir",
+      specialUnitOut,
+      "--env-path",
+      trickyEnvPath
+    ],
     {
       cwd: ws.cwd,
       encoding: "utf8",
-      env: buildIsolatedEnv(ws)
+      env: buildIsolatedEnv(ws, { LOCAL_AGENT_KIT_PYTHON: specialPyBin })
     }
   );
-  assert.equal(specialDry.status, 0, specialDry.stderr);
+  assert.equal(specialInstall.status, 0, specialInstall.stderr);
+
+  const renderedVllm = fs.readFileSync(path.join(specialUnitOut, "vllm-bridge.service"), "utf8");
+  const renderedTg = fs.readFileSync(path.join(specialUnitOut, "telegram-agent-bridge.service"), "utf8");
+
+  const expectedEnvLine = `EnvironmentFile=${trickyEnvPath.replaceAll("%", () => "%%")}`;
+  assert.ok(renderedVllm.includes(expectedEnvLine), `Expected unquoted EnvironmentFile in:\n${renderedVllm}`);
   assert.ok(
-    specialDry.stdout.includes('EnvironmentFile="/tmp/space dir/100%%$$TOKEN\\"quote\\\\back.env"'),
-    `Unexpected EnvironmentFile escaping:\n${specialDry.stdout}`
+    renderedVllm.includes(`"${specialPyBin.replaceAll("%", () => "%%")}" -B `),
+    `Expected single-$ argv[0] in:\n${renderedVllm}`
   );
   assert.ok(
-    specialDry.stdout.includes("pkg dir%%spec$$var/packages/vllm-bridge/vllm_bridge.py\""),
-    `Unexpected ExecStart escaping for vllm_bridge.py:\n${specialDry.stdout}`
+    renderedVllm.includes("pkg dir%%spec$$var/packages/vllm-bridge/vllm_bridge.py\""),
+    `Expected double-$$ argv[2] in:\n${renderedVllm}`
   );
   assert.ok(
-    specialDry.stdout.includes("pkg dir%%spec$$var/packages/telegram-agent-bridge/poller.py\""),
-    `Unexpected ExecStart escaping for poller.py:\n${specialDry.stdout}`
+    renderedTg.includes("pkg dir%%spec$$var/packages/telegram-agent-bridge/poller.py\""),
+    `Expected double-$$ argv[2] in:\n${renderedTg}`
   );
+
+  const hasSystemdAnalyze = spawnSync("sh", ["-c", "command -v systemd-analyze"], { encoding: "utf8" }).status === 0;
+  if (hasSystemdAnalyze) {
+    for (const unitName of ["vllm-bridge.service", "telegram-agent-bridge.service"]) {
+      const verifyRes = spawnSync(
+        "systemd-analyze",
+        ["--user", "verify", path.join(specialUnitOut, unitName)],
+        {
+          cwd: ws.cwd,
+          encoding: "utf8",
+          env: buildIsolatedEnv(ws)
+        }
+      );
+      const combined = `${verifyRes.stdout}\n${verifyRes.stderr}`;
+      assert.equal(verifyRes.status, 0, `systemd-analyze --user verify failed on ${unitName}:\n${combined}`);
+      assert.doesNotMatch(combined, /EnvironmentFile= path is not absolute/i);
+      assert.doesNotMatch(combined, /ignoring:/i);
+      assert.doesNotMatch(combined, /bad unit file setting/i);
+    }
+  }
 });
 
 test("vllm-bridge, telegram-bridge, and direct python3 test_telegram_bridge.py invocation behave deterministically", () => {

@@ -993,17 +993,99 @@ class TelegramAgentBridgeTests(unittest.TestCase):
             text: str = "hello"
             source: Src = field(default_factory=Src)
 
-        prev_owner = os.environ.get("OWNER_TELEGRAM_ID")
+        saved_env = {k: os.environ.get(k) for k in ("OWNER_TELEGRAM_ID", "ALLOWED_WORKSPACES", "TELEGRAM_BRIDGE_STATE_DIR", "TELEGRAM_BRIDGE_RUNNER_BIN")}
         try:
             os.environ["OWNER_TELEGRAM_ID"] = SYNTH_OWNER_ID
             os.environ["ALLOWED_WORKSPACES"] = f"alpha={self.ws_a}"
             os.environ["TELEGRAM_BRIDGE_STATE_DIR"] = str(self.state_dir)
-            self.assertIsNone(hp.on_pre_gateway_dispatch(Ev()))
+            os.environ["TELEGRAM_BRIDGE_RUNNER_BIN"] = "/bin/true"
+
+            # (b) Stranger plain message -> None
+            self.assertIsNone(hp.on_pre_gateway_dispatch(Ev(text="hello")))
+
+            # (a) Unauthorized /agy invocations (stranger user_id, group chat even with owner user_id, empty chat_type="")
+            unauthorized_events = [
+                Ev(text="/agy /jobs", source=Src(chat_id="99999", user_id="99999", chat_type="dm")),
+                Ev(text="/agy@mybot /get README.md", source=Src(chat_id="99999", user_id="99999", chat_type="private")),
+                Ev(text="/agy /jobs", source=Src(chat_id="-1001234", user_id=SYNTH_OWNER_ID, chat_type="group")),
+                Ev(text="/agy@mybot /get README.md", source=Src(chat_id=SYNTH_OWNER_ID, user_id=SYNTH_OWNER_ID, chat_type="")),
+            ]
+            for bad_ev in unauthorized_events:
+                res = hp.on_pre_gateway_dispatch(bad_ev)
+                self.assertEqual(
+                    res,
+                    {"action": "skip", "reason": "unauthorized_agy_sender"},
+                    f"Expected skip for unauthorized /agy event {bad_ev}",
+                )
+
+            # Misconfigured bridge must also skip /agy instead of falling through to unauthenticated handle_agy
+            os.environ["OWNER_TELEGRAM_ID"] = ""
+            self.assertEqual(
+                hp.on_pre_gateway_dispatch(Ev(text="/agy /jobs", source=Src(chat_id=SYNTH_OWNER_ID, user_id=SYNTH_OWNER_ID, chat_type="dm"))),
+                {"action": "skip", "reason": "bridge_misconfigured"},
+            )
+            self.assertIsNone(hp.on_pre_gateway_dispatch(Ev(text="hello")))
         finally:
-            if prev_owner is None:
-                os.environ.pop("OWNER_TELEGRAM_ID", None)
-            else:
-                os.environ["OWNER_TELEGRAM_ID"] = prev_owner
+            for k, val in saved_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+
+    def test_25_hermes_plugin_blocks_direct_or_spoofed_handle_agy_and_allows_signed_owner_dm(self) -> None:
+        import base64
+
+        mods = import_tg_pkg()
+        hp = mods["hermes_plugin"]
+
+        @dataclass
+        class Src:
+            platform: str = "telegram"
+            chat_id: str = SYNTH_OWNER_ID
+            chat_type: str = "private"
+            user_id: str = SYNTH_OWNER_ID
+
+        @dataclass
+        class Ev:
+            text: str = ""
+            source: Src = field(default_factory=Src)
+
+        saved_env = {k: os.environ.get(k) for k in ("OWNER_TELEGRAM_ID", "ALLOWED_WORKSPACES", "TELEGRAM_BRIDGE_STATE_DIR", "TELEGRAM_BRIDGE_RUNNER_BIN")}
+        try:
+            os.environ["OWNER_TELEGRAM_ID"] = SYNTH_OWNER_ID
+            os.environ["ALLOWED_WORKSPACES"] = f"alpha={self.ws_a}"
+            os.environ["TELEGRAM_BRIDGE_STATE_DIR"] = str(self.state_dir)
+            os.environ["TELEGRAM_BRIDGE_RUNNER_BIN"] = "/bin/true"
+
+            # (c) Direct handle_agy without __ctx: or with spoofed base64 __ctx: -> returns "", 0 jobs created
+            self.assertEqual(hp.handle_agy("/jobs"), "")
+            self.assertEqual(hp.handle_agy("run unauthorized task"), "")
+
+            forged_ctx = base64.urlsafe_b64encode(
+                json.dumps({"thread_id": "", "topic": "", "auth": "forged-wrong-secret"}).encode("utf-8")
+            ).decode("ascii").rstrip("=")
+            self.assertEqual(hp.handle_agy(f"__ctx:{forged_ctx} run forged task"), "")
+            jobs_dir = self.state_dir / "jobs"
+            self.assertFalse(jobs_dir.exists() and any(jobs_dir.iterdir()), "Forged handle_agy must create 0 jobs")
+
+            # (d) Legitimate owner DM -> on_pre_gateway_dispatch signs __ctx: and handle_agy executes cleanly
+            owner_ev = Ev(text="inspect workspace architecture", source=Src(chat_type="private"))
+            hook_out = hp.on_pre_gateway_dispatch(owner_ev)
+            self.assertIsInstance(hook_out, dict)
+            assert isinstance(hook_out, dict)
+            self.assertEqual(hook_out.get("action"), "rewrite")
+            rewritten = hook_out["text"]
+            self.assertTrue(rewritten.startswith("/agy __ctx:"))
+            tail_args = rewritten[len("/agy") :].strip()
+            reply = hp.handle_agy(tail_args)
+            self.assertIn("#1", reply)
+            self.assertTrue((self.state_dir / "jobs" / "1" / "job.json").is_file())
+        finally:
+            for k, val in saved_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
 
 
 if __name__ == "__main__":

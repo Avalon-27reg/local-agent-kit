@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,8 @@ else:
     import bridge
 
 CTX_PREFIX_RE = re.compile(r"^__ctx:([A-Za-z0-9_-]+)(?:\s+(.*))?$", re.DOTALL)
+AGY_CMD_RE = re.compile(r"^\s*/agy(?:@[A-Za-z0-9_]+)?(?:\s|$)", re.IGNORECASE)
+_PROCESS_CTX_SECRET = secrets.token_urlsafe(32)
 
 
 def _encode_ctx(data: dict[str, Any]) -> str:
@@ -29,26 +33,29 @@ def _encode_ctx(data: dict[str, Any]) -> str:
     return f"__ctx:{tok}"
 
 
-def _decode_ctx(raw_args: str) -> tuple[dict[str, Any], str]:
+def _decode_ctx(raw_args: str) -> tuple[dict[str, Any] | None, str]:
+    stripped = (raw_args or "").strip()
+    m = CTX_PREFIX_RE.match(stripped)
+    if not m:
+        return None, stripped
+    tok = m.group(1)
+    rest = (m.group(2) or "").strip()
+    pad = "=" * (-len(tok) % 4)
+    try:
+        loaded = json.loads(base64.urlsafe_b64decode(tok + pad).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None, rest
+    if not isinstance(loaded, dict):
+        return None, rest
     default: dict[str, Any] = {
         "thread_id": "",
         "topic": "",
         "reply_to_text": "",
         "attachments": [],
         "voice_attachments": [],
+        "auth": "",
     }
-    m = CTX_PREFIX_RE.match((raw_args or "").strip())
-    if not m:
-        return default, (raw_args or "").strip()
-    tok = m.group(1)
-    rest = (m.group(2) or "").strip()
-    pad = "=" * (-len(tok) % 4)
-    try:
-        loaded = json.loads(base64.urlsafe_b64decode(tok + pad).decode("utf-8"))
-        if isinstance(loaded, dict):
-            default.update(loaded)
-    except ValueError:
-        pass
+    default.update(loaded)
     return default, rest
 
 
@@ -64,20 +71,23 @@ def _is_owner_hermes_dm(cfg: bridge.BridgeRuntimeConfig, event: Any) -> bool:
     user_id = str(getattr(source, "user_id", "") or "").strip()
     chat_id = str(getattr(source, "chat_id", "") or "").strip()
     chat_type = str(getattr(source, "chat_type", "") or "").strip().lower()
-    if user_id != cfg.owner_id_str or chat_id != cfg.owner_id_str:
+    if chat_type not in {"dm", "private"}:
         return False
-    if chat_type and chat_type not in {"dm", "private"}:
-        return False
-    return True
+    return user_id == cfg.owner_id_str and chat_id == cfg.owner_id_str
 
 
 def on_pre_gateway_dispatch(event: Any = None, **_kwargs: Any) -> dict[str, str] | None:
+    raw_text = str(getattr(event, "text", "") or "") if event is not None else ""
     try:
         cfg = bridge.load_bridge_config(os.environ, require_bot_token=False)
     except bridge.ConfigError:
+        if AGY_CMD_RE.match(raw_text):
+            return {"action": "skip", "reason": "bridge_misconfigured"}
         return None
 
     if not _is_owner_hermes_dm(cfg, event):
+        if AGY_CMD_RE.match(raw_text):
+            return {"action": "skip", "reason": "unauthorized_agy_sender"}
         return None
 
     source = getattr(event, "source", None)
@@ -95,7 +105,11 @@ def on_pre_gateway_dispatch(event: Any = None, **_kwargs: Any) -> dict[str, str]
         else:
             reg_files.append(p)
 
-    text = str(getattr(event, "text", "") or "").strip()
+    text = raw_text.strip()
+    m_cmd = AGY_CMD_RE.match(text)
+    if m_cmd:
+        text = text[m_cmd.end() :].strip()
+
     ctx_tok = _encode_ctx(
         {
             "thread_id": thread_id,
@@ -103,14 +117,25 @@ def on_pre_gateway_dispatch(event: Any = None, **_kwargs: Any) -> dict[str, str]
             "reply_to_text": reply_text,
             "attachments": reg_files,
             "voice_attachments": voice_files,
+            "auth": _PROCESS_CTX_SECRET,
         }
     )
     return {"action": "rewrite", "text": f"/agy {ctx_tok} {text}".rstrip()}
 
 
 def handle_agy(raw_args: str) -> str:
-    cfg = bridge.load_bridge_config(os.environ, require_bot_token=False)
     ctx, text = _decode_ctx(raw_args)
+    if ctx is None:
+        return ""
+    auth = ctx.get("auth")
+    if not isinstance(auth, str) or not hmac.compare_digest(auth, _PROCESS_CTX_SECRET):
+        return ""
+
+    try:
+        cfg = bridge.load_bridge_config(os.environ, require_bot_token=False)
+    except bridge.ConfigError:
+        return ""
+
     return bridge.handle_owner_text(
         cfg=cfg,
         text=text,
@@ -146,6 +171,7 @@ def main(argv: list[str] | None = None) -> int:
                     "name": "telegram-agent-bridge",
                     "version": "1.0.0",
                     "pluginDir": str(pkg_dir),
+                    "manifest": str(pkg_dir / "plugin.yaml"),
                     "entrypoint": "telegram_agent_bridge:register",
                 },
                 indent=2,
