@@ -44,7 +44,14 @@ MAX_SEND_FILES = 10
 SECRET_DENY_RULES = [
     "read_file(**/.env)",
     "read_file(**/.env.*)",
+    "read_file(**/.env*)",
     "read_file(**/*.env)",
+    "read_file(**/.ssh/**)",
+    "read_file(**/.aws/**)",
+    "read_file(**/.gnupg/**)",
+    "read_file(**/.kube/**)",
+    "read_file(**/.docker/**)",
+    "read_file(**/.config/gh/**)",
     "read_file(**/*.pem)",
     "read_file(**/*.key)",
     "read_file(**/*.p12)",
@@ -59,6 +66,8 @@ SECRET_DENY_RULES = [
     "read_file(**/.git-credentials)",
     "read_file(**/.pgpass)",
     "read_file(**/config.sqlite)",
+    "read_file(**/auth.json)",
+    "read_file(**/.credentials.json)",
 ]
 
 WORK_COMMAND_DENY_RULES = [
@@ -357,15 +366,20 @@ def _run_managed_subprocess(
 ) -> tuple[int, str, str, bool, bool]:
     """Spawns a subprocess in its own process group and polls for completion, timeout, or cancel.flag."""
     jf = job_dir / "job.json"
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        spawn_rc = 127 if isinstance(exc, FileNotFoundError) else 126
+        return spawn_rc, "", f"Failed to execute {argv[0]!r}: {exc}", False, False
+
     job["child_pgid"] = proc.pid
     bridge.atomic_write_json(jf, job)
 
@@ -552,6 +566,8 @@ def main(argv: list[str] | None = None) -> int:
     def is_cancelled() -> bool:
         return sig_cancelled or cancel_flag.exists()
 
+    job: dict[str, Any] = {}
+    thread_id = ""
     try:
         job = json.loads(job_file.read_text(encoding="utf-8"))
         thread_id = str(job.get("thread_id") or "")
@@ -595,10 +611,7 @@ def main(argv: list[str] | None = None) -> int:
 
         cwd = Path(str(job.get("cwd") or cfg.workspaces[cfg.default_workspace]))
         if not any(cwd.resolve() == ws.resolve() or cwd.resolve().is_relative_to(ws.resolve()) for ws in cfg.workspaces.values()):
-            job["status"] = "error"
-            job["pid"] = None
-            bridge.atomic_write_json(job_file, job)
-            return bridge.EX_CONFIG
+            raise bridge.ConfigError(f"Job workspace {str(cwd)!r} is outside ALLOWED_WORKSPACES")
 
         backend = str(job.get("backend") or cfg.backend)
         model_id = str(job.get("model_id") or "gemini-4-neon-high")
@@ -649,15 +662,17 @@ def main(argv: list[str] | None = None) -> int:
                 job["prompt"] = prompt
                 bridge.atomic_write_json(job_file, job)
             elif not prompt:
-                job["status"] = "error"
-                job["finished_ts"] = time.time()
-                job["pid"] = None
-                bridge.atomic_write_json(job_file, job)
                 fail_text = (
                     f"Задача #{job_id}: не удалось распознать голос ({stt_err_msg})."
                     if cfg.lang == "ru"
                     else f"Job #{job_id}: voice transcription failed ({stt_err_msg})."
                 )
+                job["status"] = "error"
+                job["error"] = fail_text
+                job["finished_at"] = bridge.utc_now_str()
+                job["finished_ts"] = time.time()
+                job["pid"] = None
+                bridge.atomic_write_json(job_file, job)
                 (job_dir / "response.md").write_text(fail_text + "\n", encoding="utf-8")
                 deliver_text_response(cfg, fail_text, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
                 return 1
@@ -748,6 +763,8 @@ def main(argv: list[str] | None = None) -> int:
                 sent_paths.append(str(fpath))
 
         job["status"] = final_status
+        if final_status == "error":
+            job["error"] = body
         job["finished_at"] = bridge.utc_now_str()
         job["finished_ts"] = finished_ts
         job["duration_sec"] = elapsed
@@ -762,6 +779,24 @@ def main(argv: list[str] | None = None) -> int:
         full_message = f"{header}\n\n{body}"
         deliver_text_response(cfg, full_message, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
         return 0 if final_status == "done" else 1
+    except Exception as exc:
+        safe_err = bridge.mask_token(str(exc), cfg.bot_token)
+        err_text = (
+            f"Задача #{job_id} завершилась ошибкой: {safe_err}"
+            if cfg.lang == "ru"
+            else f"Job #{job_id} failed: {safe_err}"
+        )
+        if isinstance(job, dict) and job:
+            job["status"] = "error"
+            job["error"] = safe_err
+            job["finished_at"] = bridge.utc_now_str()
+            job["finished_ts"] = time.time()
+            job["child_pgid"] = None
+            job["pid"] = None
+            bridge.atomic_write_json(job_file, job)
+        (job_dir / "response.md").write_text(err_text + "\n", encoding="utf-8")
+        deliver_text_response(cfg, err_text, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
+        return bridge.EX_CONFIG if isinstance(exc, bridge.ConfigError) else 1
     finally:
         try:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)

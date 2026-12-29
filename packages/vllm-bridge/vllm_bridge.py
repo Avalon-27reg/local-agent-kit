@@ -49,6 +49,7 @@ HOP_BY_HOP_HEADERS = {
     b"transfer-encoding",
     b"upgrade",
 }
+RETRYABLE_IDEMPOTENT_METHODS = {b"GET", b"HEAD", b"OPTIONS"}
 
 
 class ConfigError(ValueError):
@@ -61,6 +62,10 @@ class BadHttpRequest(ValueError):
 
 class PayloadTooLargeError(ValueError):
     """Raised when Content-Length or chunked stream exceeds VLLM_MAX_BODY_BYTES (maps to HTTP 413)."""
+
+
+class UpstreamMidStreamError(ConnectionError):
+    """Raised when upstream fails after response headers/bytes have already been sent to client."""
 
 
 @dataclass
@@ -449,18 +454,24 @@ async def read_client_request(reader: asyncio.StreamReader, cfg: BridgeConfig) -
     )
 
 
-def format_json_http_response(status_code: int, reason: str, payload_obj: Any, close: bool = True) -> bytes:
+def format_json_http_response(
+    status_code: int,
+    reason: str,
+    payload_obj: Any,
+    close: bool = True,
+    head_only: bool = False,
+) -> bytes:
     payload = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
     conn_val = b"close" if close else b"keep-alive"
-    return (
+    head = (
         f"HTTP/1.1 {status_code} {reason}\r\n".encode("ascii")
         + b"Content-Type: application/json\r\n"
         + f"Content-Length: {len(payload)}\r\n".encode("ascii")
         + b"Connection: "
         + conn_val
         + b"\r\n\r\n"
-        + payload
     )
+    return head if head_only else (head + payload)
 
 
 def parse_prometheus_sample(line: str, metric_names: tuple[str, ...]) -> float | None:
@@ -546,7 +557,12 @@ async def _read_upstream_response_headers(reader: asyncio.StreamReader, timeout_
     return status_code, raw_lines, meta
 
 
-async def query_slots_response(cfg: BridgeConfig, authorization: bytes, close: bool) -> bytes:
+async def query_slots_response(
+    cfg: BridgeConfig,
+    authorization: bytes,
+    close: bool,
+    head_only: bool = False,
+) -> bytes:
     known = False
     busy = True
     writer: asyncio.StreamWriter | None = None
@@ -616,12 +632,14 @@ async def query_slots_response(cfg: BridgeConfig, authorization: bytes, close: b
             "Service Unavailable",
             {"error": {"message": "no slot available", "code": 503}},
             close=close,
+            head_only=head_only,
         )
     return format_json_http_response(
         200,
         "OK",
         [{"id": 0, "is_processing": False, "state": 0}],
         close=close,
+        head_only=head_only,
     )
 
 
@@ -678,75 +696,92 @@ async def relay_upstream_response(
     """Reads exactly one HTTP response from upstream and streams it to client.
 
     Returns `(upstream_can_reuse, client_must_close)`.
+    Raises `UpstreamMidStreamError` if upstream fails after bytes were already written to `client_writer`.
     """
-    while True:
-        status_code, raw_lines, meta = await _read_upstream_response_headers(up_reader, cfg.idle_timeout_s)
-        client_writer.write(b"\r\n".join(raw_lines) + b"\r\n\r\n")
-        await client_writer.drain()
-        if 100 <= status_code < 200 and status_code != 101:
-            continue
-        break
-
-    up_conn_tokens = {tok.strip() for tok in meta.get(b"connection", b"").lower().split(b",") if tok.strip()}
-    up_version_is_10 = raw_lines[0].startswith(b"HTTP/1.0")
-    upstream_can_reuse = (b"close" not in up_conn_tokens) and not (
-        up_version_is_10 and b"keep-alive" not in up_conn_tokens
-    )
-
-    if req.method == b"HEAD" or status_code in {204, 304}:
-        return upstream_can_reuse, req.wants_close
-
-    te = meta.get(b"transfer-encoding", b"").lower()
-    if b"chunked" in te:
+    started_client_write = False
+    try:
         while True:
-            size_line = await asyncio.wait_for(_read_bounded_line(up_reader, 8192), timeout=cfg.idle_timeout_s)
-            if not size_line:
-                raise ConnectionError("Unexpected EOF during upstream chunked response")
-            client_writer.write(size_line)
-            size_tok = size_line.strip().split(b";", 1)[0]
-            chunk_size = int(size_tok or b"0", 16)
-            if chunk_size == 0:
-                while True:
-                    t_line = await asyncio.wait_for(_read_bounded_line(up_reader, 8192), timeout=cfg.idle_timeout_s)
-                    if not t_line:
-                        break
-                    client_writer.write(t_line)
-                    if t_line == b"\r\n":
-                        break
+            status_code, raw_lines, meta = await _read_upstream_response_headers(up_reader, cfg.idle_timeout_s)
+            is_interim_1xx = 100 <= status_code < 200 and status_code != 101
+            te = meta.get(b"transfer-encoding", b"").lower()
+            if not is_interim_1xx and b"chunked" not in te and b"content-length" in meta:
+                if not ASCII_DIGITS_RE.fullmatch(meta[b"content-length"]):
+                    raise ValueError("Invalid upstream Content-Length")
+
+            started_client_write = True
+            client_writer.write(b"\r\n".join(raw_lines) + b"\r\n\r\n")
+            await client_writer.drain()
+            if is_interim_1xx:
+                continue
+            break
+
+        up_conn_tokens = {tok.strip() for tok in meta.get(b"connection", b"").lower().split(b",") if tok.strip()}
+        up_version_is_10 = raw_lines[0].startswith(b"HTTP/1.0")
+        upstream_can_reuse = (b"close" not in up_conn_tokens) and not (
+            up_version_is_10 and b"keep-alive" not in up_conn_tokens
+        )
+
+        if req.method == b"HEAD" or status_code in {204, 304}:
+            return upstream_can_reuse, req.wants_close
+
+        if b"chunked" in te:
+            while True:
+                size_line = await asyncio.wait_for(_read_bounded_line(up_reader, 8192), timeout=cfg.idle_timeout_s)
+                if not size_line or not size_line.endswith(b"\r\n"):
+                    raise ConnectionError("Unexpected EOF during upstream chunked response")
+                size_tok = size_line[:-2].split(b";", 1)[0].strip()
+                if not size_tok or not HEX_DIGITS_RE.fullmatch(size_tok):
+                    raise ValueError("Invalid upstream chunk size")
+                client_writer.write(size_line)
+                chunk_size = int(size_tok, 16)
+                if chunk_size == 0:
+                    while True:
+                        t_line = await asyncio.wait_for(_read_bounded_line(up_reader, 8192), timeout=cfg.idle_timeout_s)
+                        if not t_line or not t_line.endswith(b"\r\n"):
+                            raise ConnectionError("Truncated upstream chunk trailers")
+                        client_writer.write(t_line)
+                        if t_line == b"\r\n":
+                            break
+                    await client_writer.drain()
+                    break
+                remaining = chunk_size + 2
+                while remaining > 0:
+                    piece = await asyncio.wait_for(
+                        up_reader.read(min(65536, remaining)),
+                        timeout=cfg.idle_timeout_s,
+                    )
+                    if not piece:
+                        raise ConnectionError("Truncated chunk data from upstream")
+                    remaining -= len(piece)
+                    client_writer.write(piece)
                 await client_writer.drain()
-                break
-            remaining = chunk_size + 2
+            return upstream_can_reuse, req.wants_close
+
+        if b"content-length" in meta:
+            remaining = int(meta[b"content-length"], 10)
             while remaining > 0:
-                piece = await asyncio.wait_for(
-                    up_reader.read(min(65536, remaining)),
-                    timeout=cfg.idle_timeout_s,
-                )
+                piece = await asyncio.wait_for(up_reader.read(min(65536, remaining)), timeout=cfg.idle_timeout_s)
                 if not piece:
-                    raise ConnectionError("Truncated chunk data from upstream")
+                    raise ConnectionError("Truncated Content-Length body from upstream")
                 remaining -= len(piece)
                 client_writer.write(piece)
-            await client_writer.drain()
-        return upstream_can_reuse, req.wants_close
+                await client_writer.drain()
+            return upstream_can_reuse, req.wants_close
 
-    if b"content-length" in meta:
-        remaining = int(meta[b"content-length"], 10)
-        while remaining > 0:
-            piece = await asyncio.wait_for(up_reader.read(min(65536, remaining)), timeout=cfg.idle_timeout_s)
+        # Unbounded stream until upstream EOF (e.g., HTTP/1.0 or Connection: close SSE)
+        while True:
+            piece = await asyncio.wait_for(up_reader.read(65536), timeout=cfg.idle_timeout_s)
             if not piece:
-                raise ConnectionError("Truncated Content-Length body from upstream")
-            remaining -= len(piece)
+                break
             client_writer.write(piece)
             await client_writer.drain()
-        return upstream_can_reuse, req.wants_close
-
-    # Unbounded stream until upstream EOF (e.g., HTTP/1.0 or Connection: close SSE)
-    while True:
-        piece = await asyncio.wait_for(up_reader.read(65536), timeout=cfg.idle_timeout_s)
-        if not piece:
-            break
-        client_writer.write(piece)
-        await client_writer.drain()
-    return False, True
+        return False, True
+    except UpstreamMidStreamError:
+        raise
+    except (ConnectionError, OSError, ValueError, asyncio.TimeoutError) as exc:
+        if started_client_write:
+            raise UpstreamMidStreamError(str(exc)) from exc
+        raise
 
 
 async def handle_client(
@@ -803,7 +838,12 @@ async def handle_client(
                         )
                     )
                 else:
-                    slots_resp = await query_slots_response(cfg, req.authorization, close=req.wants_close)
+                    slots_resp = await query_slots_response(
+                        cfg,
+                        req.authorization,
+                        close=req.wants_close,
+                        head_only=(req.method == b"HEAD"),
+                    )
                     client_writer.write(slots_resp)
                 await client_writer.drain()
                 if req.wants_close:
@@ -818,6 +858,8 @@ async def handle_client(
 
             sent_and_relayed = False
             for attempt in range(2):
+                if up_writer is not None and (up_writer.is_closing() or up_reader is None or up_reader.at_eof()):
+                    close_upstream()
                 reused_existing = up_writer is not None
                 if up_writer is None or up_reader is None:
                     try:
@@ -860,9 +902,12 @@ async def handle_client(
                     if must_close_client:
                         return
                     break
+                except UpstreamMidStreamError:
+                    close_upstream()
+                    return
                 except (ConnectionError, OSError, ValueError) as exc:
                     close_upstream()
-                    if reused_existing and attempt == 0:
+                    if reused_existing and attempt == 0 and req.method in RETRYABLE_IDEMPOTENT_METHODS:
                         continue
                     client_writer.write(
                         format_json_http_response(

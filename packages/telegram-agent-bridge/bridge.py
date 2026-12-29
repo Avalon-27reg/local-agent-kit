@@ -148,7 +148,7 @@ def _has_forbidden_secret_segment(parts: tuple[str, ...]) -> bool:
     for idx, seg in enumerate(lowered):
         if seg in FORBIDDEN_EXACT_SEGMENTS:
             return True
-        if seg.startswith(".env."):
+        if seg.startswith(".env"):
             return True
         if seg.endswith(FORBIDDEN_SUFFIXES):
             return True

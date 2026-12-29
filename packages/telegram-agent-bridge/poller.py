@@ -82,8 +82,10 @@ def download_telegram_media(
     cfg: bridge.BridgeRuntimeConfig,
     file_id: str,
     default_suffix: str = ".bin",
+    api_caller: Callable[..., dict[str, Any]] | None = None,
 ) -> Path:
-    meta_resp = bridge.telegram_api_json(cfg, "getFile", {"file_id": file_id}, timeout=20.0)
+    caller = api_caller or bridge.telegram_api_json
+    meta_resp = caller(cfg, "getFile", {"file_id": file_id}, 20.0)
     result = meta_resp.get("result") or {}
     declared_size = int(result.get("file_size") or 0)
     if declared_size > MAX_DOWNLOAD_BYTES:
@@ -132,6 +134,7 @@ def download_telegram_media(
 def _extract_and_download_attachments(
     cfg: bridge.BridgeRuntimeConfig,
     msg: dict[str, Any],
+    api_caller: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str], str | None]:
     regular_files: list[str] = []
     voice_files: list[str] = []
@@ -147,26 +150,26 @@ def _extract_and_download_attachments(
             best = photos[-1]
             if isinstance(best, dict) and best.get("file_id"):
                 check_pre_size(best)
-                dl = download_telegram_media(cfg, str(best["file_id"]), ".jpg")
+                dl = download_telegram_media(cfg, str(best["file_id"]), ".jpg", api_caller=api_caller)
                 regular_files.append(str(dl))
 
         voice = msg.get("voice")
         if isinstance(voice, dict) and voice.get("file_id"):
             check_pre_size(voice)
-            dl = download_telegram_media(cfg, str(voice["file_id"]), ".ogg")
+            dl = download_telegram_media(cfg, str(voice["file_id"]), ".ogg", api_caller=api_caller)
             voice_files.append(str(dl))
 
         audio = msg.get("audio")
         if isinstance(audio, dict) and audio.get("file_id"):
             check_pre_size(audio)
-            dl = download_telegram_media(cfg, str(audio["file_id"]), ".mp3")
+            dl = download_telegram_media(cfg, str(audio["file_id"]), ".mp3", api_caller=api_caller)
             voice_files.append(str(dl))
 
         doc = msg.get("document")
         if isinstance(doc, dict) and doc.get("file_id"):
             check_pre_size(doc)
             orig_ext = Path(str(doc.get("file_name") or "")).suffix.lower() or ".bin"
-            dl = download_telegram_media(cfg, str(doc["file_id"]), orig_ext)
+            dl = download_telegram_media(cfg, str(doc["file_id"]), orig_ext, api_caller=api_caller)
             if orig_ext in VOICE_EXTENSIONS:
                 voice_files.append(str(dl))
             else:
@@ -178,12 +181,24 @@ def _extract_and_download_attachments(
             else "Attachment exceeds the 20 MiB limit and was rejected."
         )
         return [], [], warn
+    except (RuntimeError, bridge.TelegramHttpError, OSError) as exc:
+        safe_detail = bridge.mask_token(str(exc), cfg.bot_token)[:240]
+        err_msg = (
+            f"Не удалось загрузить вложение из Telegram: {safe_detail}"
+            if cfg.lang == "ru"
+            else f"Failed to download Telegram attachment: {safe_detail}"
+        )
+        return [], [], err_msg
 
     return regular_files, voice_files, None
 
 
-def _default_dispatch(cfg: bridge.BridgeRuntimeConfig, msg: dict[str, Any]) -> str:
-    reg_files, voice_files, size_err = _extract_and_download_attachments(cfg, msg)
+def _default_dispatch(
+    cfg: bridge.BridgeRuntimeConfig,
+    msg: dict[str, Any],
+    api_caller: Callable[..., dict[str, Any]] | None = None,
+) -> str:
+    reg_files, voice_files, size_err = _extract_and_download_attachments(cfg, msg, api_caller=api_caller)
     if size_err:
         return size_err
 
@@ -213,7 +228,7 @@ def poll_once(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
     caller = api_caller or bridge.telegram_api_json
-    dispatcher = message_dispatcher or _default_dispatch
+    dispatcher = message_dispatcher or (lambda c, m: _default_dispatch(c, m, api_caller=caller))
 
     with bridge.state_lock(cfg.state_dir):
         state = bridge.load_state_unlocked(cfg)

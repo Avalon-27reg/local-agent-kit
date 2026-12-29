@@ -802,6 +802,10 @@ class TelegramAgentBridgeTests(unittest.TestCase):
         secret_rel_paths = [
             ".env",
             ".env.production",
+            ".envrc",
+            ".env~",
+            ".env-local",
+            ".env_prod",
             "service.env",
             ".ssh/id_ed25519",
             ".aws/config",
@@ -835,12 +839,28 @@ class TelegramAgentBridgeTests(unittest.TestCase):
         innocent_link.symlink_to(self.ws_a / ".env")
         self.assertFalse(bridge.is_safe_send_path(innocent_link, cfg.workspaces, out_dir))
 
-        # /get search must NOT find files outside ALLOWED_WORKSPACES or secret files
+        # /get search and SEND_FILE: must NOT expose outside paths or .env* variants (.envrc, .env~, .env-local)
+        runner = mods["runner"]
+        self.assertIn("read_file(**/.env*)", runner.SECRET_DENY_RULES)
+        self.assertIn("read_file(**/.ssh/**)", runner.SECRET_DENY_RULES)
+        self.assertIn("read_file(**/auth.json)", runner.SECRET_DENY_RULES)
+        self.assertIn("read_file(**/.credentials.json)", runner.SECRET_DENY_RULES)
+        clean_out_dir = self.state_dir / "jobs" / "10" / "out"
+        clean_out_dir.mkdir(parents=True, exist_ok=True)
+        (clean_out_dir / ".envrc").write_text("export TOKEN=secret\n", encoding="utf-8")
+        _clean, send_extracted = runner.extract_safe_send_files(
+            cfg,
+            f"Done\nSEND_FILE: {self.ws_a / '.envrc'}\nSEND_FILE: {self.ws_a / '.env~'}\nSEND_FILE: {self.ws_a / '.env-local'}\n",
+            clean_out_dir,
+        )
+        self.assertEqual(send_extracted, [])
+
         tg = MockTelegramServer()
         try:
             cfg_tg = bridge.load_bridge_config(self._base_env({"TELEGRAM_API_BASE": tg.api_base}))
             self.assertIn("not found", bridge.handle_owner_text(cfg_tg, "/get notes.pdf").lower())
             self.assertIn("not found", bridge.handle_owner_text(cfg_tg, "/get .npmrc").lower())
+            self.assertIn("not found", bridge.handle_owner_text(cfg_tg, "/get .envrc").lower())
             ok_get = bridge.handle_owner_text(cfg_tg, "/get architecture.pdf")
             self.assertIn("architecture.pdf", ok_get)
         finally:
@@ -1086,6 +1106,120 @@ class TelegramAgentBridgeTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = val
+
+    def test_26_runner_handles_missing_agent_binary_and_poller_survives_download_failure(self) -> None:
+        tg = MockTelegramServer()
+        try:
+            # (a) Missing AGY_BIN must NOT crash runner silently in status='running'; must record error and notify owner
+            jdir = self.state_dir / "jobs" / "1"
+            (jdir / "out").mkdir(parents=True, exist_ok=True)
+            (jdir / "job.json").write_text(
+                json.dumps(
+                    {
+                        "id": "1",
+                        "status": "starting",
+                        "backend": "agy",
+                        "mode": "plan",
+                        "workspace": "alpha",
+                        "cwd": str(self.ws_a),
+                        "model_id": "gemini-4-neon-high",
+                        "prompt": "analyze repo",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "AGY_BIN": str(self.root / "nonexistent-agy-binary"),
+                }
+            )
+            res = subprocess.run(
+                [sys.executable, "-B", str(RUNNER_PATH), "1"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 1)
+            saved_job = json.loads((jdir / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_job["status"], "error")
+            self.assertTrue(bool(saved_job.get("error")), "job['error'] must be populated on binary spawn failure")
+            self.assertIsNone(saved_job.get("pid"))
+            self.assertTrue((jdir / "response.md").is_file())
+            sent_msgs = [c for c in tg.calls if c["path"].endswith("/sendMessage")]
+            self.assertGreaterEqual(len(sent_msgs), 1, "Owner must receive Telegram error notification when AGY_BIN is missing")
+
+            # Also verify ConfigError inside runner (e.g., custom_argv work mode missing AGENT_CUSTOM_WORK_ARGV_JSON)
+            jdir2 = self.state_dir / "jobs" / "2"
+            (jdir2 / "out").mkdir(parents=True, exist_ok=True)
+            (jdir2 / "job.json").write_text(
+                json.dumps(
+                    {
+                        "id": "2",
+                        "status": "starting",
+                        "backend": "custom_argv",
+                        "mode": "work",
+                        "workspace": "alpha",
+                        "cwd": str(self.ws_a),
+                        "model_id": "custom",
+                        "prompt": "edit",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env2 = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "AGENT_ALLOW_WRITE": "1",
+                    "AGENT_BACKEND": "custom_argv",
+                    "AGENT_CUSTOM_PLAN_ARGV_JSON": '["/bin/echo","ok"]',
+                }
+            )
+            res2 = subprocess.run([sys.executable, "-B", str(RUNNER_PATH), "2"], env=env2, capture_output=True, text=True, timeout=10)
+            self.assertEqual(res2.returncode, 78)
+            saved_job2 = json.loads((jdir2 / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_job2["status"], "error")
+            self.assertIsNone(saved_job2.get("pid"))
+            self.assertTrue((jdir2 / "response.md").is_file())
+
+            # (b) Media download network/HTTP failure in poller.poll_once must NOT crash poller and must mask bot token
+            mods = import_tg_pkg()
+            poller = mods["poller"]
+            cfg_poll = mods["bridge"].load_bridge_config(self._base_env({"TELEGRAM_API_BASE": tg.api_base}), require_bot_token=True)
+            sent_texts: list[str] = []
+
+            def failing_getfile_caller(_cfg: Any, method: str, payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+                if method == "getUpdates":
+                    return {
+                        "ok": True,
+                        "result": [
+                            {
+                                "update_id": 501,
+                                "message": {
+                                    "message_id": 99,
+                                    "chat": {"id": int(SYNTH_OWNER_ID), "type": "private"},
+                                    "from": {"id": int(SYNTH_OWNER_ID), "is_bot": False},
+                                    "photo": [{"file_id": "broken_net_photo", "file_size": 128}],
+                                    "caption": "inspect screenshot",
+                                },
+                            }
+                        ],
+                    }
+                if method == "getFile":
+                    raise RuntimeError(f"Connection reset on https://api.telegram.org/bot{SYNTH_BOT_TOKEN}/getFile")
+                if method == "sendMessage":
+                    sent_texts.append(str(payload.get("text") or ""))
+                    return {"ok": True, "result": {"message_id": 100}}
+                return {"ok": True, "result": {}}
+
+            processed = poller.poll_once(cfg_poll, api_caller=failing_getfile_caller)
+            self.assertEqual(processed, 1)
+            self.assertEqual(len(sent_texts), 1)
+            self.assertNotIn("TEST_TOKEN_SYNTHETIC", sent_texts[0])
+            self.assertIn("123456:[REDACTED]", sent_texts[0])
+        finally:
+            tg.close()
 
 
 if __name__ == "__main__":

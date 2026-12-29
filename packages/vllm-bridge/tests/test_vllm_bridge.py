@@ -640,6 +640,175 @@ class VllmBridgeTests(unittest.TestCase):
             bridge.close()
             upstream.close()
 
+    def test_18_midstream_upstream_disconnect_closes_cleanly_without_502_or_post_retry(self) -> None:
+        counts = {"get": 0, "post": 0}
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(8)
+        up_port = int(srv_sock.getsockname()[1])
+        stop_ev = threading.Event()
+
+        def raw_upstream_loop() -> None:
+            srv_sock.settimeout(0.2)
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv_sock.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(2.0)
+                    while not stop_ev.is_set():
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            try:
+                                chunk = conn.recv(4096)
+                            except OSError:
+                                chunk = b""
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if b"\r\n\r\n" not in buf:
+                            break
+                        head, _, rest = buf.partition(b"\r\n\r\n")
+                        lines = head.decode("iso-8859-1").split("\r\n")
+                        method, path_t, _ = lines[0].split(" ", 2)
+                        cl = 0
+                        for ln in lines[1:]:
+                            if ln.lower().startswith("content-length:"):
+                                cl = int(ln.split(":", 1)[1].strip())
+                        while len(rest) < cl:
+                            more = conn.recv(4096)
+                            if not more:
+                                break
+                            rest += more
+
+                        if method == "GET" and path_t == "/bad-cl":
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                b"Content-Type: text/plain\r\n"
+                                b"Content-Length: not-a-number\r\n\r\n"
+                                b"payload"
+                            )
+                            break
+                        if method == "GET" and path_t == "/trunc":
+                            counts["get"] += 1
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                b"Content-Type: text/plain\r\n"
+                                b"Content-Length: 50\r\n\r\n"
+                                b"0123456789"
+                            )
+                            break
+                        if method == "GET" and path_t == "/v1/models":
+                            counts["get"] += 1
+                            ok_body = b'{"object":"list","data":[]}'
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                b"Content-Type: application/json\r\n"
+                                + f"Content-Length: {len(ok_body)}\r\n".encode("ascii")
+                                + b"Connection: keep-alive\r\n\r\n"
+                                + ok_body
+                            )
+                            continue
+                        if method == "POST":
+                            counts["post"] += 1
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                b"Content-Type: application/json\r\n"
+                                b"Content-Length: 50\r\n\r\n"
+                                b"ABCDEFGHIJ"
+                            )
+                            break
+
+        t = threading.Thread(target=raw_upstream_loop, daemon=True)
+        t.start()
+        bridge = RunningBridgeProcess({"VLLM_UPSTREAM_HOST": "127.0.0.1", "VLLM_UPSTREAM_PORT": str(up_port)})
+        try:
+            # (a0) Malformed upstream Content-Length rejected with clean 502 BEFORE writing 200 headers
+            raw_bad_cl = send_raw_http(bridge.port, b"GET /bad-cl HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            self.assertTrue(raw_bad_cl.startswith(b"HTTP/1.1 502"), f"Expected clean 502, got {raw_bad_cl!r}")
+            self.assertNotIn(b"HTTP/1.1 200", raw_bad_cl)
+
+            # (a) Truncated Content-Length: 50 after 10 bytes -> client receives exact 10 bytes + EOF, NO appended 502
+            raw_a = send_raw_http(bridge.port, b"GET /trunc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            _head_a, _, body_a = raw_a.partition(b"\r\n\r\n")
+            self.assertEqual(body_a, b"0123456789")
+            self.assertNotIn(b"HTTP/1.1 502", raw_a)
+
+            # (b) Warmed keep-alive socket followed by truncated POST -> POST sent ONCE, exact 10 bytes + EOF
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=5) as sock:
+                sock.settimeout(3.0)
+                sock.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                s1, _, _ = read_one_http_response(sock)
+                self.assertEqual(s1, 200)
+
+                post_payload = b'{"model":"m","messages":[]}'
+                sock.sendall(
+                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(post_payload)}\r\n\r\n".encode("ascii")
+                    + post_payload
+                )
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                raw_b = b"".join(chunks)
+
+            self.assertEqual(counts["post"], 1, "Non-idempotent POST must NEVER be retried after dispatch")
+            _head_b, _, body_b = raw_b.partition(b"\r\n\r\n")
+            self.assertEqual(body_b, b"ABCDEFGHIJ")
+            self.assertNotIn(b"HTTP/1.1 502", raw_b)
+            self.assertEqual(raw_b.count(b"HTTP/1.1 200"), 1)
+        finally:
+            stop_ev.set()
+            srv_sock.close()
+            t.join(timeout=2)
+            bridge.close()
+
+    def test_19_head_slots_omits_body_and_preserves_keepalive_framing(self) -> None:
+        upstream = MockUpstreamServer()
+        bridge = RunningBridgeProcess({"VLLM_UPSTREAM_HOST": "127.0.0.1", "VLLM_UPSTREAM_PORT": str(upstream.port)})
+        try:
+            with socket.create_connection(("127.0.0.1", bridge.port), timeout=5) as sock:
+                sock.settimeout(3.0)
+
+                # 1) HEAD /slots (200 OK): must carry non-zero Content-Length header and ZERO body bytes on wire
+                upstream.metrics_body = b"vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n"
+                sock.sendall(b"HEAD /slots HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                time.sleep(0.05)
+                wire1 = sock.recv(65536)
+                head1, sep1, trailing1 = wire1.partition(b"\r\n\r\n")
+                self.assertEqual(sep1, b"\r\n\r\n")
+                self.assertTrue(head1.startswith(b"HTTP/1.1 200 OK"))
+                self.assertIn(b"Content-Length: 42", head1)
+                self.assertEqual(trailing1, b"", f"HEAD /slots must emit 0 body bytes on wire, got {trailing1!r}")
+
+                # 2) HEAD /slots (503 Service Unavailable) on SAME keep-alive socket: ZERO body bytes on wire
+                upstream.metrics_body = b"vllm:num_requests_running 2\nvllm:num_requests_waiting 0\n"
+                sock.sendall(b"HEAD /slots HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                time.sleep(0.05)
+                wire2 = sock.recv(65536)
+                head2, sep2, trailing2 = wire2.partition(b"\r\n\r\n")
+                self.assertEqual(sep2, b"\r\n\r\n")
+                self.assertTrue(head2.startswith(b"HTTP/1.1 503 Service Unavailable"))
+                self.assertEqual(trailing2, b"", f"HEAD /slots 503 must emit 0 body bytes on wire, got {trailing2!r}")
+
+                # 3) Immediately follow with GET /v1/models on the SAME keep-alive socket
+                sock.sendall(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                s3, _h3, b3 = read_one_http_response(sock)
+                self.assertEqual(s3, 200)
+                self.assertEqual(json.loads(b3.decode("utf-8"))["object"], "list")
+        finally:
+            bridge.close()
+            upstream.close()
+
 
 if __name__ == "__main__":
     unittest.main()
