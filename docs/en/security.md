@@ -11,7 +11,7 @@ Both `vllm-bridge` and `telegram-agent-bridge` validate every security boundary 
 | `vllm-bridge` bind host | Must be loopback (`127.0.0.0/8`, `::1`, `localhost`) unless `VLLM_BRIDGE_ALLOW_REMOTE=1` | Prints diagnostic to `stderr` and exits `78` |
 | `OWNER_TELEGRAM_ID` | Required strict regex `^[1-9][0-9]{4,14}$`; every message verifies `chat.type == "private"`, `not from.is_bot`, and `chat.id == from.id == OWNER_TELEGRAM_ID` | Exits `78` on bad config; silently drops all non-owner updates |
 | `ALLOWED_WORKSPACES` | Required existing directories; broad roots `/`, `$HOME`, `/tmp`, `/etc`, `/var` and secret paths are rejected | Exits `78` before starting poller or runner |
-| Token & `.env` hygiene | Bot tokens are masked as `<bot_id>:[REDACTED]` in all logs/errors; `doctor --env-file` checks `0600` via `stat()` without reading secret values | `doctor` exits `1` if permissions are wider than `0600` |
+| Token & `.env` hygiene | Bot tokens are masked as `<bot_id>:[REDACTED]` in all logs/errors; `doctor --env-path` checks `0600` via `stat()` without reading secret values | `doctor` exits `1` if permissions are wider than `0600` |
 
 ## 2. True Read-Only `plan` Default vs Opt-In `work` Containerization
 
@@ -32,5 +32,5 @@ File retrieval (`/get`) and agent attachments (`SEND_FILE:` / `job_dir/out`) are
 ```bash
 # Verify Node >= 20, Python >= 3.10, and 0600 permissions on your environment file:
 chmod 600 ~/.config/local-agent-kit/agent-kit.env
-npx --yes github:Avalon-27reg/local-agent-kit doctor --env-file ~/.config/local-agent-kit/agent-kit.env
+npx --yes github:Avalon-27reg/local-agent-kit doctor --env-path ~/.config/local-agent-kit/agent-kit.env
 ```

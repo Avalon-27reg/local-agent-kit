@@ -16,17 +16,29 @@ after(() => {
 });
 
 function runCli(args, envExtra = {}) {
-  return spawnSync(process.execPath, ["--", CLI_BIN, ...args], {
+  return spawnSync(process.execPath, [CLI_BIN, ...args], {
     cwd: ws.cwd,
     encoding: "utf8",
     env: buildIsolatedEnv(ws, envExtra)
   });
 }
 
-test("CLI enforces POSIX/WSL2, Node >= 20, Python >= 3.10, and exit 2 on unknown subcommands/flags without stack traces", () => {
+test("CLI uses portable #!/usr/bin/env node shebang and enforces POSIX/WSL2, Node >= 20, Python >= 3.10, and exit 2 without stack traces", () => {
+  const cliFirstLine = fs.readFileSync(CLI_BIN, "utf8").split(/\r?\n/, 1)[0];
+  assert.equal(cliFirstLine, "#!/usr/bin/env node");
+
   const helpRes = runCli(["--help"]);
   assert.equal(helpRes.status, 0, helpRes.stderr);
   assert.match(helpRes.stdout, /local-agent-kit/);
+  assert.match(helpRes.stdout, /--env-path <path>/);
+  assert.equal(helpRes.stdout.includes("--env-file"), false, "--help must advertise --env-path, not --env-file");
+
+  const directHelpRes = spawnSync(CLI_BIN, ["--help"], {
+    cwd: ws.cwd,
+    encoding: "utf8",
+    env: buildIsolatedEnv(ws)
+  });
+  assert.equal(directHelpRes.status, 0, directHelpRes.stderr);
 
   const winRes = runCli(["doctor"], { LOCAL_AGENT_KIT_TEST_PLATFORM: "win32" });
   assert.equal(winRes.status, 2);
@@ -52,27 +64,70 @@ test("CLI enforces POSIX/WSL2, Node >= 20, Python >= 3.10, and exit 2 on unknown
   assert.doesNotMatch(badTransport.stderr, /^\s*at\s+/m);
 });
 
-test("doctor validates 0600 permissions on --env-file without ever reading or printing env values", () => {
+test("doctor validates regular file type and 0600 permissions on --env-path (including chmod 0000 and 0600 directories) without opening or reading secrets", () => {
   const docOk = runCli(["doctor"]);
   assert.equal(docOk.status, 0, docOk.stderr);
+
+  const missingRes = runCli(["doctor", "--env-path", path.join(ws.root, "does-not-exist.env")]);
+  assert.equal(missingRes.status, 1);
+  assert.match(missingRes.stderr, /does not exist/);
+
+  const ctrlCharRes = runCli(["doctor", "--env-path", "bad\nline.env"]);
+  assert.equal(ctrlCharRes.status, 2);
 
   const envFile = path.join(ws.root, "sample-check.env");
   const canary = "CANARY_SECRET_NEVER_READ_994411";
   fs.writeFileSync(envFile, `TELEGRAM_BOT_TOKEN=${canary}\n`, { encoding: "utf8", mode: 0o644 });
   fs.chmodSync(envFile, 0o644);
 
-  const badPerm = runCli(["doctor", "--env-file", envFile]);
+  const badPerm = runCli(["doctor", "--env-path", envFile]);
   assert.equal(badPerm.status, 1);
   assert.match(badPerm.stderr + badPerm.stdout, /0600|chmod 600/);
   assert.equal((badPerm.stdout + badPerm.stderr).includes(canary), false);
 
   fs.chmodSync(envFile, 0o600);
-  const goodPerm = runCli(["doctor", "--env-file", envFile]);
+  const goodPerm = runCli(["doctor", "--env-path", envFile]);
   assert.equal(goodPerm.status, 0, goodPerm.stderr);
   assert.equal((goodPerm.stdout + goodPerm.stderr).includes(canary), false);
+
+  const configAliasRes = runCli(["doctor", "--config", envFile]);
+  assert.equal(configAliasRes.status, 0, configAliasRes.stderr);
+  assert.equal((configAliasRes.stdout + configAliasRes.stderr).includes(canary), false);
+
+  // Proof that neither C++ Node nor JS ever calls open(O_RDONLY): chmod 0000 fails permission check cleanly with 0000 diagnostic
+  const unreadableFile = path.join(ws.root, "unreadable-0000.env");
+  fs.writeFileSync(unreadableFile, `TELEGRAM_BOT_TOKEN=${canary}\n`, { encoding: "utf8", mode: 0o600 });
+  fs.chmodSync(unreadableFile, 0o000);
+  try {
+    const zeroPerm = runCli(["doctor", "--env-path", unreadableFile]);
+    assert.equal(zeroPerm.status, 1);
+    assert.match(zeroPerm.stderr, /0000/);
+    assert.equal((zeroPerm.stdout + zeroPerm.stderr).includes(canary), false);
+  } finally {
+    fs.chmodSync(unreadableFile, 0o600);
+  }
+
+  // Directory with mode 0600 must be rejected as not a regular file
+  const dir0600 = path.join(ws.root, "dir-as-env-0600");
+  fs.mkdirSync(dir0600, { mode: 0o700 });
+  fs.chmodSync(dir0600, 0o600);
+  try {
+    const dirRes = runCli(["doctor", "--env-path", dir0600]);
+    assert.equal(dirRes.status, 1);
+    assert.match(dirRes.stderr, /not a regular file/);
+  } finally {
+    fs.chmodSync(dir0600, 0o700);
+  }
+
+  // Symlink pointing to a 0600 file must also be rejected by lstatSync().isFile()
+  const linkPath = path.join(ws.root, "symlink.env");
+  fs.symlinkSync(envFile, linkPath);
+  const linkRes = runCli(["doctor", "--env-path", linkPath]);
+  assert.equal(linkRes.status, 1);
+  assert.match(linkRes.stderr, /not a regular file/);
 });
 
-test("print-ccr-config emits valid CCR v3 JSON snippet and install-systemd renders hardened units with RestartPreventExitStatus=78", () => {
+test("print-ccr-config emits valid CCR v3 JSON and install-systemd quotes and escapes paths per systemd.syntax(7)", () => {
   const ccrRes = runCli(["print-ccr-config"]);
   assert.equal(ccrRes.status, 0, ccrRes.stderr);
   const parsed = JSON.parse(ccrRes.stdout);
@@ -86,30 +141,74 @@ test("print-ccr-config emits valid CCR v3 JSON snippet and install-systemd rende
   assert.match(dryRes.stdout, /Restart=on-failure/);
   assert.match(dryRes.stdout, /RestartPreventExitStatus=78/);
 
+  // Control characters in paths must exit 2
+  const badNewlineEnv = runCli(["install-systemd", "--dry-run", "--env-path", "/tmp/evil\nExecStart=/bin/sh"]);
+  assert.equal(badNewlineEnv.status, 2);
+  const badCrTarget = runCli(["install-systemd", "--dry-run", "--target-dir", "/tmp/evil\rdir"]);
+  assert.equal(badCrTarget.status, 2);
+
+  // Nonexistent future --env-path works without Node C++ --env-file interception
   const unitOutDir = path.join(ws.root, "systemd-user");
-  const installRes = spawnSync(
-    CLI_BIN,
-    ["install-systemd", "--target-dir", unitOutDir, "--env-file", "/etc/local-agent-kit/bridge.env"],
+  const installRes = runCli([
+    "install-systemd",
+    "--target-dir",
+    unitOutDir,
+    "--env-path",
+    "/etc/local-agent-kit/future-bridge.env"
+  ]);
+  assert.equal(installRes.status, 0, installRes.stderr);
+  for (const unitName of ["vllm-bridge.service", "telegram-agent-bridge.service"]) {
+    const unitContent = fs.readFileSync(path.join(unitOutDir, unitName), "utf8");
+    assert.match(unitContent, /Restart=on-failure/);
+    assert.match(unitContent, /RestartPreventExitStatus=78/);
+    assert.match(unitContent, /^EnvironmentFile="\/etc\/local-agent-kit\/future-bridge\.env"$/m);
+    assert.match(unitContent, /^ExecStart="[^"]+" -B "[^"]+\.py"$/m);
+
+    const templateRaw = fs.readFileSync(path.join(REPO_ROOT, "systemd", unitName), "utf8");
+    assert.match(templateRaw, /Restart=on-failure/);
+    assert.match(templateRaw, /RestartPreventExitStatus=78/);
+  }
+
+  // Verify systemd.syntax(7) escaping for spaces, %, $, ", and \ in both EnvironmentFile= and ExecStart=
+  const specialPkgRoot = path.join(ws.root, "pkg dir%spec$var");
+  fs.mkdirSync(path.join(specialPkgRoot, "bin"), { recursive: true });
+  fs.mkdirSync(path.join(specialPkgRoot, "systemd"), { recursive: true });
+  fs.copyFileSync(CLI_BIN, path.join(specialPkgRoot, "bin", "local-agent-kit.mjs"));
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "systemd", "vllm-bridge.service"),
+    path.join(specialPkgRoot, "systemd", "vllm-bridge.service")
+  );
+  fs.copyFileSync(
+    path.join(REPO_ROOT, "systemd", "telegram-agent-bridge.service"),
+    path.join(specialPkgRoot, "systemd", "telegram-agent-bridge.service")
+  );
+
+  const trickyEnvPath = '/tmp/space dir/100%$TOKEN"quote\\back.env';
+  const specialDry = spawnSync(
+    process.execPath,
+    [path.join(specialPkgRoot, "bin", "local-agent-kit.mjs"), "install-systemd", "--dry-run", "--env-path", trickyEnvPath],
     {
       cwd: ws.cwd,
       encoding: "utf8",
       env: buildIsolatedEnv(ws)
     }
   );
-  assert.equal(installRes.status, 0, installRes.stderr);
-  for (const unitName of ["vllm-bridge.service", "telegram-agent-bridge.service"]) {
-    const unitContent = fs.readFileSync(path.join(unitOutDir, unitName), "utf8");
-    assert.match(unitContent, /Restart=on-failure/);
-    assert.match(unitContent, /RestartPreventExitStatus=78/);
-    assert.match(unitContent, /EnvironmentFile=\/etc\/local-agent-kit\/bridge\.env/);
-
-    const templateRaw = fs.readFileSync(path.join(REPO_ROOT, "systemd", unitName), "utf8");
-    assert.match(templateRaw, /Restart=on-failure/);
-    assert.match(templateRaw, /RestartPreventExitStatus=78/);
-  }
+  assert.equal(specialDry.status, 0, specialDry.stderr);
+  assert.ok(
+    specialDry.stdout.includes('EnvironmentFile="/tmp/space dir/100%%$$TOKEN\\"quote\\\\back.env"'),
+    `Unexpected EnvironmentFile escaping:\n${specialDry.stdout}`
+  );
+  assert.ok(
+    specialDry.stdout.includes("pkg dir%%spec$$var/packages/vllm-bridge/vllm_bridge.py\""),
+    `Unexpected ExecStart escaping for vllm_bridge.py:\n${specialDry.stdout}`
+  );
+  assert.ok(
+    specialDry.stdout.includes("pkg dir%%spec$$var/packages/telegram-agent-bridge/poller.py\""),
+    `Unexpected ExecStart escaping for poller.py:\n${specialDry.stdout}`
+  );
 });
 
-test("vllm-bridge and telegram-bridge subcommands propagate exit 78 on fail-closed configuration errors", () => {
+test("vllm-bridge, telegram-bridge, and direct python3 test_telegram_bridge.py invocation behave deterministically", () => {
   const vllmFail = runCli(["vllm-bridge"], { VLLM_BRIDGE_HOST: "0.0.0.0" });
   assert.equal(vllmFail.status, 78);
 
@@ -118,9 +217,25 @@ test("vllm-bridge and telegram-bridge subcommands propagate exit 78 on fail-clos
     TELEGRAM_BOT_TOKEN: ""
   });
   assert.equal(tgFail.status, 78);
+
+  // Verify direct script invocation of test_telegram_bridge.py works without unittest discover pre-imports
+  const directImportProbe = spawnSync(
+    "python3",
+    [
+      "-B",
+      path.join(REPO_ROOT, "packages", "telegram-agent-bridge", "tests", "test_telegram_bridge.py"),
+      "TelegramAgentBridgeTests.test_22_stt_missing_faster_whisper_returns_install_hint_without_crash"
+    ],
+    {
+      cwd: ws.cwd,
+      encoding: "utf8",
+      env: buildIsolatedEnv(ws)
+    }
+  );
+  assert.equal(directImportProbe.status, 0, directImportProbe.stderr);
 });
 
-test(".env.example, workspaces.example.json, and docs/{en,ru} maintain passthrough defaults and 100% structural parity", () => {
+test(".env.example, workspaces.example.json, README*.md, and docs/{en,ru} use --env-path and maintain 100% structural parity", () => {
   const envExample = fs.readFileSync(path.join(REPO_ROOT, ".env.example"), "utf8");
   assert.match(envExample, /^VLLM_ENABLE_THINKING=passthrough$/m);
   assert.match(envExample, /^VLLM_MIN_OUTPUT_TOKENS=0$/m);
@@ -134,6 +249,12 @@ test(".env.example, workspaces.example.json, and docs/{en,ru} maintain passthrou
   assert.equal(typeof wsExample.default, "string");
   assert.equal(typeof wsExample.workspaces, "object");
 
+  for (const readmeName of ["README.md", "README.ru.md", "README.zh-CN.md", "README.es.md"]) {
+    const rmText = fs.readFileSync(path.join(REPO_ROOT, readmeName), "utf8");
+    assert.equal(rmText.includes("--env-file"), false, `${readmeName} must use --env-path instead of --env-file`);
+    assert.match(rmText, /--env-path/);
+  }
+
   const docNames = ["vllm-bridge.md", "ccr-image-cap.md", "telegram-agent-bridge.md", "security.md"];
   for (const docName of docNames) {
     const enPath = path.join(REPO_ROOT, "docs", "en", docName);
@@ -144,6 +265,8 @@ test(".env.example, workspaces.example.json, and docs/{en,ru} maintain passthrou
     const enText = fs.readFileSync(enPath, "utf8");
     const ruText = fs.readFileSync(ruPath, "utf8");
 
+    assert.equal(enText.includes("--env-file"), false, `docs/en/${docName} must not contain --env-file`);
+    assert.equal(ruText.includes("--env-file"), false, `docs/ru/${docName} must not contain --env-file`);
     assert.doesNotMatch(enText, /[\u0400-\u04FF]/, `docs/en/${docName} must contain 0 Cyrillic`);
     assert.equal(ruText.includes("\u2014"), false, `docs/ru/${docName} must contain 0 U+2014 em-dashes`);
 

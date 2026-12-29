@@ -11,7 +11,7 @@
 | Хост бинда `vllm-bridge` | Строго loopback (`127.0.0.0/8`, `::1`, `localhost`), если не задан `VLLM_BRIDGE_ALLOW_REMOTE=1` | Диагностика в `stderr` и выход с кодом `78` |
 | `OWNER_TELEGRAM_ID` | Обязательный формат `^[1-9][0-9]{4,14}$`; на каждом апдейте проверяется `chat.type == "private"`, `not from.is_bot` и `chat.id == from.id == OWNER_TELEGRAM_ID` | Выход `78` при неверном конфиге; полное игнорирование чужих сообщений |
 | `ALLOWED_WORKSPACES` | Обязательный список существующих папок проектов; широкие корни `/`, `$HOME`, `/tmp`, `/etc`, `/var` и секретные пути запрещены | Выход `78` до старта поллера или раннера |
-| Защита токенов и `.env` | Токен бота маскируется как `<bot_id>:[REDACTED]` во всех логах; `doctor --env-file` проверяет права `0600` через `stat()` без чтения секретов | `doctor` возвращает `exit 1`, если права шире `0600` |
+| Защита токенов и `.env` | Токен бота маскируется как `<bot_id>:[REDACTED]` во всех логах; `doctor --env-path` проверяет права `0600` через `stat()` без чтения секретов | `doctor` возвращает `exit 1`, если права шире `0600` |
 
 ## 2. Истинный read-only режим `plan` по умолчанию и контейнеризация для `work`
 
@@ -32,5 +32,5 @@
 ```bash
 # Проверьте Node >= 20, Python >= 3.10 и права 0600 на конфигурационном файле:
 chmod 600 ~/.config/local-agent-kit/agent-kit.env
-npx --yes github:Avalon-27reg/local-agent-kit doctor --env-file ~/.config/local-agent-kit/agent-kit.env
+npx --yes github:Avalon-27reg/local-agent-kit doctor --env-path ~/.config/local-agent-kit/agent-kit.env
 ```

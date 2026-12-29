@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile={{ENV_FILE}}
-ExecStart={{PYTHON_BIN}} -B {{PACKAGE_ROOT}}/packages/vllm-bridge/vllm_bridge.py
+ExecStart={{PYTHON_BIN}} -B {{SCRIPT_PATH}}
 Restart=on-failure
 RestartSec=3
 RestartPreventExitStatus=78

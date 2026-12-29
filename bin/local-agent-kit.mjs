@@ -1,13 +1,13 @@
-#!/usr/bin/env -S node --
+#!/usr/bin/env node
 /**
  * Local-Agent-Kit POSIX CLI (`Linux` / `macOS`, or `WSL2` on Windows).
  *
  * Subcommands:
- *   doctor [--env-file <path>]
+ *   doctor [--env-path <path>]
  *   print-ccr-config [--module-path <path>]
  *   vllm-bridge [args...]
  *   telegram-bridge [--transport standalone|hermes] [args...]
- *   install-systemd [--target-dir <dir>] [--env-file <path>] [--dry-run]
+ *   install-systemd [--target-dir <dir>] [--env-path <path>] [--dry-run]
  *   selftest
  */
 
@@ -30,6 +30,30 @@ function failUsage(message) {
 function failRuntime(message, code = 1) {
   process.stderr.write(`[local-agent-kit] ${message}\n`);
   process.exit(code);
+}
+
+function assertSafeCliPath(rawValue, label) {
+  if (typeof rawValue !== "string" || rawValue.length === 0) {
+    failUsage(`Empty path provided for ${label}`);
+  }
+  if (/[\r\n\0]/.test(rawValue)) {
+    failUsage(`Invalid control character (CR/LF/NUL) in ${label}`);
+  }
+  return rawValue;
+}
+
+/**
+ * Escapes and double-quotes an argument or file path according to systemd.syntax(7):
+ * backslash -> `\\`, double-quote -> `\"`, specifier `%` -> `%%`, env `$` -> `$$`.
+ */
+export function escapeSystemdQuotedPath(rawPath, label = "systemd path") {
+  const checked = assertSafeCliPath(rawPath, label);
+  const escaped = checked
+    .replaceAll("\\", () => "\\\\")
+    .replaceAll('"', () => '\\"')
+    .replaceAll("%", () => "%%")
+    .replaceAll("$", () => "$$");
+  return `"${escaped}"`;
 }
 
 function checkPosixAndNode() {
@@ -115,11 +139,11 @@ function printHelp() {
       "  local-agent-kit <subcommand> [options]",
       "",
       "Subcommands:",
-      "  doctor [--env-file <path>]                                  Verify POSIX runtime, Node >= 20, Python >= 3.10, and 0600 env permissions",
+      "  doctor [--env-path <path>]                                  Verify POSIX runtime, Node >= 20, Python >= 3.10, and 0600 env permissions",
       "  print-ccr-config [--module-path <path>]                     Print CCR v3 (@musistudio/claude-code-router >= 3.0) plugin JSON snippet",
       "  vllm-bridge [args...]                                       Start HTTP/1.1 canonical-header and model-alias proxy for vLLM",
       "  telegram-bridge [--transport standalone|hermes] [args...]   Start read-only-first mobile Telegram agent remote",
-      "  install-systemd [--target-dir <dir>] [--env-file <path>] [--dry-run]",
+      "  install-systemd [--target-dir <dir>] [--env-path <path>] [--dry-run]",
       "                                                              Render or install systemd --user service units",
       "  selftest                                                    Run >= 50 offline unit & loopback tests across all 3 modules",
       "",
@@ -130,23 +154,32 @@ function printHelp() {
   );
 }
 
+function parseEnvPathFlag(arg, args, index) {
+  const flagNames = ["--env-path", "--config", "--env-file"];
+  if (flagNames.includes(arg)) {
+    const next = args[index + 1];
+    if (!next || next.startsWith("-")) {
+      failUsage(`Missing path argument after ${arg}`);
+    }
+    return { matched: true, value: assertSafeCliPath(next, arg), advance: 1 };
+  }
+  for (const prefix of ["--env-path=", "--config=", "--env-file="]) {
+    if (arg.startsWith(prefix)) {
+      const val = arg.slice(prefix.length);
+      return { matched: true, value: assertSafeCliPath(val, prefix.slice(0, -1)), advance: 0 };
+    }
+  }
+  return { matched: false, value: "", advance: 0 };
+}
+
 function runDoctor(args) {
-  let envFile = "";
+  let envPath = "";
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
-    if (arg === "--env-file" || arg === "--env-path") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) {
-        failUsage(`Missing path argument after ${arg}`);
-      }
-      envFile = next;
-      i += 1;
-    } else if (arg.startsWith("--env-file=")) {
-      envFile = arg.slice("--env-file=".length);
-      if (!envFile) failUsage("Empty path in --env-file");
-    } else if (arg.startsWith("--env-path=")) {
-      envFile = arg.slice("--env-path=".length);
-      if (!envFile) failUsage("Empty path in --env-path");
+    const parsedEnv = parseEnvPathFlag(arg, args, i);
+    if (parsedEnv.matched) {
+      envPath = parsedEnv.value;
+      i += parsedEnv.advance;
     } else {
       failUsage(`Unknown option for doctor: ${arg}`);
     }
@@ -160,23 +193,31 @@ function runDoctor(args) {
   process.stdout.write(`[OK] Python: ${pythonVersion} (${pythonBin}, >= 3.10)\n`);
 
   let hasPermFailure = false;
-  if (envFile) {
-    const resolvedEnv = path.resolve(envFile);
-    if (!fs.existsSync(resolvedEnv)) {
-      process.stderr.write(`[FAIL] env-file does not exist: ${resolvedEnv}\n`);
+  if (envPath) {
+    const resolvedEnv = path.resolve(envPath);
+    let st = null;
+    try {
+      // Metadata-only lstat check: NEVER follow symlinks, open FIFOs, or read secret values
+      st = fs.lstatSync(resolvedEnv);
+    } catch {
+      st = null;
+    }
+    if (!st) {
+      process.stderr.write(`[FAIL] env-path does not exist: ${resolvedEnv}\n`);
+      hasPermFailure = true;
+    } else if (!st.isFile()) {
+      process.stderr.write(`[FAIL] env-path is not a regular file: ${resolvedEnv}\n`);
       hasPermFailure = true;
     } else {
-      // Metadata-only stat check: NEVER open or read secret values from --env-file
-      const st = fs.statSync(resolvedEnv);
       const mode = st.mode & 0o777;
       const octal = mode.toString(8).padStart(4, "0");
       if ((mode & 0o077) !== 0 || mode !== 0o600) {
         process.stderr.write(
-          `[FAIL] env-file permissions are ${octal} on ${resolvedEnv}; expected 0600. Run: chmod 600 ${resolvedEnv}\n`
+          `[FAIL] env-path permissions are ${octal} on ${resolvedEnv}; expected 0600. Run: chmod 600 ${resolvedEnv}\n`
         );
         hasPermFailure = true;
       } else {
-        process.stdout.write(`[OK] env-file permissions: ${octal} (${resolvedEnv})\n`);
+        process.stdout.write(`[OK] env-path permissions: ${octal} (${resolvedEnv})\n`);
       }
     }
   }
@@ -209,10 +250,10 @@ function runPrintCcrConfig(args) {
     if (arg === "--module-path") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) failUsage("Missing path after --module-path");
-      customModulePath = path.resolve(next);
+      customModulePath = path.resolve(assertSafeCliPath(next, "--module-path"));
       i += 1;
     } else if (arg.startsWith("--module-path=")) {
-      customModulePath = path.resolve(arg.slice("--module-path=".length));
+      customModulePath = path.resolve(assertSafeCliPath(arg.slice("--module-path=".length), "--module-path"));
     } else {
       failUsage(`Unknown option for print-ccr-config: ${arg}`);
     }
@@ -299,7 +340,7 @@ function runInstallSystemd(args) {
 
   const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
   let targetDir = path.join(xdgConfig, "systemd", "user");
-  let envFile = path.join(xdgConfig, "local-agent-kit", "agent-kit.env");
+  let envPath = path.join(xdgConfig, "local-agent-kit", "agent-kit.env");
   let dryRun = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -309,32 +350,44 @@ function runInstallSystemd(args) {
     } else if (arg === "--target-dir") {
       const next = args[i + 1];
       if (!next || next.startsWith("-")) failUsage("Missing directory path after --target-dir");
-      targetDir = path.resolve(next);
+      targetDir = path.resolve(assertSafeCliPath(next, "--target-dir"));
       i += 1;
     } else if (arg.startsWith("--target-dir=")) {
-      targetDir = path.resolve(arg.slice("--target-dir=".length));
-    } else if (arg === "--env-file" || arg === "--env-path") {
-      const next = args[i + 1];
-      if (!next || next.startsWith("-")) failUsage(`Missing file path after ${arg}`);
-      envFile = path.resolve(next);
-      i += 1;
-    } else if (arg.startsWith("--env-file=")) {
-      envFile = path.resolve(arg.slice("--env-file=".length));
-    } else if (arg.startsWith("--env-path=")) {
-      envFile = path.resolve(arg.slice("--env-path=".length));
+      targetDir = path.resolve(assertSafeCliPath(arg.slice("--target-dir=".length), "--target-dir"));
     } else {
-      failUsage(`Unknown option for install-systemd: ${arg}`);
+      const parsedEnv = parseEnvPathFlag(arg, args, i);
+      if (parsedEnv.matched) {
+        envPath = path.resolve(parsedEnv.value);
+        i += parsedEnv.advance;
+      } else {
+        failUsage(`Unknown option for install-systemd: ${arg}`);
+      }
     }
   }
 
-  const units = ["vllm-bridge.service", "telegram-agent-bridge.service"];
-  const rendered = units.map((unitName) => {
+  assertSafeCliPath(targetDir, "--target-dir");
+  const quotedPython = escapeSystemdQuotedPath(pythonBin, "python executable");
+  const quotedEnv = escapeSystemdQuotedPath(envPath, "--env-path");
+
+  const unitSpecs = [
+    {
+      unitName: "vllm-bridge.service",
+      scriptPath: path.join(PKG_ROOT, "packages", "vllm-bridge", "vllm_bridge.py")
+    },
+    {
+      unitName: "telegram-agent-bridge.service",
+      scriptPath: path.join(PKG_ROOT, "packages", "telegram-agent-bridge", "poller.py")
+    }
+  ];
+
+  const rendered = unitSpecs.map(({ unitName, scriptPath }) => {
     const tplPath = path.join(PKG_ROOT, "systemd", unitName);
     const raw = fs.readFileSync(tplPath, "utf8");
+    const quotedScript = escapeSystemdQuotedPath(scriptPath, unitName);
     const content = raw
-      .replaceAll("{{PYTHON_BIN}}", pythonBin)
-      .replaceAll("{{PACKAGE_ROOT}}", PKG_ROOT)
-      .replaceAll("{{ENV_FILE}}", envFile);
+      .replaceAll("{{PYTHON_BIN}}", () => quotedPython)
+      .replaceAll("{{SCRIPT_PATH}}", () => quotedScript)
+      .replaceAll("{{ENV_FILE}}", () => quotedEnv);
     return { unitName, content };
   });
 
@@ -355,7 +408,7 @@ function runInstallSystemd(args) {
     [
       "",
       "Next steps:",
-      `  1. Populate ${envFile} from .env.example and run: chmod 600 ${envFile}`,
+      `  1. Populate ${envPath} from .env.example and run: chmod 600 ${envPath}`,
       "  2. Reload user units: systemctl --user daemon-reload",
       "  3. Enable desired bridge: systemctl --user enable --now vllm-bridge.service"
     ].join("\n") + "\n"
@@ -479,6 +532,16 @@ function runSelftest(args) {
   }
 }
 
+function isDirectCliInvocation() {
+  const argv1 = process.argv[1];
+  if (!argv1) return false;
+  try {
+    return fs.realpathSync(argv1) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(argv1) === __filename;
+  }
+}
+
 function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 0 || argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help") {
@@ -522,4 +585,6 @@ function main() {
   }
 }
 
-main();
+if (isDirectCliInvocation()) {
+  main();
+}

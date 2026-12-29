@@ -28,7 +28,7 @@ Requires **Linux or macOS** (or **WSL2** on Windows), **Node.js >= 20**, and **P
 npx --yes github:Avalon-27reg/local-agent-kit selftest
 
 # 2. Check Node/Python versions and verify 0600 permissions on your env file (never reads secret values):
-npx --yes github:Avalon-27reg/local-agent-kit doctor --env-file ~/.config/local-agent-kit/agent-kit.env
+npx --yes github:Avalon-27reg/local-agent-kit doctor --env-path ~/.config/local-agent-kit/agent-kit.env
 
 # 3. Print the ready-to-use plugin JSON snippet for Claude Code Router v3 (@musistudio/claude-code-router >= 3.0):
 npx --yes github:Avalon-27reg/local-agent-kit print-ccr-config
@@ -61,13 +61,13 @@ Full bilingual module guides live in [`docs/en/`](./docs/en/) and [`docs/ru/`](.
 # Install systemd --user service templates (with Restart=on-failure and RestartPreventExitStatus=78):
 npx --yes github:Avalon-27reg/local-agent-kit install-systemd \
   --target-dir ~/.config/systemd/user \
-  --env-file ~/.config/local-agent-kit/agent-kit.env
+  --env-path ~/.config/local-agent-kit/agent-kit.env
 ```
 
 | Exit Code | Meaning | Typical Trigger |
 |---|---|---|
 | `0` | Success | `selftest` passed, `doctor` clean (`0600`), config printed, or daemon stopped cleanly |
-| `1` | Runtime / lock error | `poller.lock` already held by a running poller before `getUpdates`, or `--env-file` permissions wider than `0600` |
+| `1` | Runtime / lock error | `poller.lock` already held by a running poller before `getUpdates`, or `--env-path` permissions wider than `0600` |
 | `2` | CLI / platform usage error | Native `win32` outside `WSL2`, Node `< 20`, Python `< 3.10`, or unknown subcommand/flag |
 | `78` | Fatal configuration / conflict (`EX_CONFIG`) | Non-loopback `vllm-bridge` bind without `VLLM_BRIDGE_ALLOW_REMOTE=1`, invalid `OWNER_TELEGRAM_ID`, unsafe `ALLOWED_WORKSPACES`, or Telegram `HTTP 409 Conflict` |
 

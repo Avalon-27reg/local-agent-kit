@@ -28,7 +28,7 @@
 npx --yes github:Avalon-27reg/local-agent-kit selftest
 
 # 2. Проверить версии Node/Python и права 0600 на env-файле (значения секретов не читаются):
-npx --yes github:Avalon-27reg/local-agent-kit doctor --env-file ~/.config/local-agent-kit/agent-kit.env
+npx --yes github:Avalon-27reg/local-agent-kit doctor --env-path ~/.config/local-agent-kit/agent-kit.env
 
 # 3. Вывести готовый JSON-фрагмент подключения плагина для Claude Code Router v3 (>= 3.0):
 npx --yes github:Avalon-27reg/local-agent-kit print-ccr-config
@@ -61,13 +61,13 @@ npx --yes github:Avalon-27reg/local-agent-kit install-systemd --dry-run
 # Установить шаблоны сервисов systemd --user (с Restart=on-failure и RestartPreventExitStatus=78):
 npx --yes github:Avalon-27reg/local-agent-kit install-systemd \
   --target-dir ~/.config/systemd/user \
-  --env-file ~/.config/local-agent-kit/agent-kit.env
+  --env-path ~/.config/local-agent-kit/agent-kit.env
 ```
 
 | Код выхода | Значение | Типичная причина |
 |---|---|---|
 | `0` | Успешно | Прошёл `selftest`, чистый `doctor` (`0600`), выведен конфиг или сервис штатно остановлен |
-| `1` | Ошибка выполнения или замка | Замок `poller.lock` уже занят работающим поллером до `getUpdates`, либо права `--env-file` шире `0600` |
+| `1` | Ошибка выполнения или замка | Замок `poller.lock` уже занят работающим поллером до `getUpdates`, либо права `--env-path` шире `0600` |
 | `2` | Ошибка аргументов или платформы | Нативный `win32` вне `WSL2`, Node `< 20`, Python `< 3.10` или неизвестная подкоманда/флаг |
 | `78` | Фатальная ошибка конфигурации (`EX_CONFIG`) | Бинд `vllm-bridge` вне loopback без `VLLM_BRIDGE_ALLOW_REMOTE=1`, невалидный `OWNER_TELEGRAM_ID`, опасный `ALLOWED_WORKSPACES` или `HTTP 409 Conflict` от Telegram |
 

@@ -28,7 +28,7 @@
 npx --yes github:Avalon-27reg/local-agent-kit selftest
 
 # 2. 检查 Node/Python 版本并校验配置文件的 0600 权限（绝不读取或打印密钥值）：
-npx --yes github:Avalon-27reg/local-agent-kit doctor --env-file ~/.config/local-agent-kit/agent-kit.env
+npx --yes github:Avalon-27reg/local-agent-kit doctor --env-path ~/.config/local-agent-kit/agent-kit.env
 
 # 3. 输出适用于 Claude Code Router v3 (@musistudio/claude-code-router >= 3.0) 的插件配置 JSON：
 npx --yes github:Avalon-27reg/local-agent-kit print-ccr-config
@@ -61,13 +61,13 @@ npx --yes github:Avalon-27reg/local-agent-kit install-systemd --dry-run
 # 安装 systemd --user 服务单元（内置 Restart=on-failure 与 RestartPreventExitStatus=78）：
 npx --yes github:Avalon-27reg/local-agent-kit install-systemd \
   --target-dir ~/.config/systemd/user \
-  --env-file ~/.config/local-agent-kit/agent-kit.env
+  --env-path ~/.config/local-agent-kit/agent-kit.env
 ```
 
 | 退出码 | 含义 | 触发场景 |
 |---|---|---|
 | `0` | 执行成功 | `selftest` 全部通过、`doctor` 校验通过（`0600`）、配置成功输出或服务正常退出 |
-| `1` | 运行时或锁冲突 | `poller.lock` 已被运行中的轮询器占用（在 `getUpdates` 前本地退出），或 `--env-file` 权限宽于 `0600` |
+| `1` | 运行时或锁冲突 | `poller.lock` 已被运行中的轮询器占用（在 `getUpdates` 前本地退出），或 `--env-path` 权限宽于 `0600` |
 | `2` | 参数或平台不支持 | 在 `WSL2` 之外的原生 `win32` 运行、Node `< 20`、Python `< 3.10` 或未知子命令/参数 |
 | `78` | 致命配置或冲突（`EX_CONFIG`） | 未设置 `VLLM_BRIDGE_ALLOW_REMOTE=1` 绑定非回环地址、`OWNER_TELEGRAM_ID` 无效、`ALLOWED_WORKSPACES` 不安全或 Telegram 返回 `HTTP 409 Conflict` |
 

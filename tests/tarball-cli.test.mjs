@@ -116,9 +116,34 @@ test("npm pack tarball enforces strict files whitelist and runs selftest (>= 50 
   const isolatedEnv = buildIsolatedEnv(ws);
   delete isolatedEnv.CCR_AI_GATEWAY_ENTRY;
 
+  const unpackedBin = path.join(pkgRoot, "bin", "local-agent-kit.mjs");
+  const drySystemdRes = spawnSync(
+    process.execPath,
+    [unpackedBin, "install-systemd", "--dry-run", "--env-path", "/tmp/nonexistent-future.env"],
+    {
+      cwd: emptyUserCwd,
+      encoding: "utf8",
+      env: isolatedEnv
+    }
+  );
+  assert.equal(drySystemdRes.status, 0, `Unpacked install-systemd --env-path failed: ${drySystemdRes.stderr}`);
+  assert.match(drySystemdRes.stdout, /EnvironmentFile="\/tmp\/nonexistent-future\.env"/);
+
+  const missingDoctorRes = spawnSync(
+    process.execPath,
+    [unpackedBin, "doctor", "--env-path", "/tmp/nonexistent.env"],
+    {
+      cwd: emptyUserCwd,
+      encoding: "utf8",
+      env: isolatedEnv
+    }
+  );
+  assert.equal(missingDoctorRes.status, 1, `Expected exit 1 for missing --env-path, got ${missingDoctorRes.status}: ${missingDoctorRes.stderr}`);
+  assert.match(missingDoctorRes.stderr, /does not exist/);
+
   const selftestRes = spawnSync(
     process.execPath,
-    [path.join(pkgRoot, "bin", "local-agent-kit.mjs"), "selftest"],
+    [unpackedBin, "selftest"],
     {
       cwd: emptyUserCwd,
       encoding: "utf8",

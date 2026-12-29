@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import fcntl
-import importlib
+import importlib.util
 import json
 import os
 import socket
