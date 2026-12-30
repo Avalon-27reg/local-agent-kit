@@ -396,12 +396,15 @@ def _run_managed_subprocess(
     timeout_sec: int,
     grace_sec: float,
     cancel_check_fn: Any,
+    extra_env: Mapping[str, str] | None = None,
 ) -> tuple[int, str, str, bool, bool]:
     """Spawns a subprocess in its own process group, draining stdout/stderr concurrently while polling."""
+    child_env = {**os.environ, **extra_env} if extra_env is not None else None
     try:
         proc = subprocess.Popen(
             argv,
             cwd=str(cwd),
+            env=child_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -472,35 +475,40 @@ def _build_openai_local_helper_argv(
                 history = []
     history.append({"role": "user", "content": prompt})
     req_file = job_dir / "openai_request.json"
-    req_file.write_text(
-        json.dumps(
-            {
-                "url": f"{cfg.openai_base_url}/chat/completions",
-                "api_key": cfg.openai_api_key,
-                "model": cfg.openai_model,
-                "messages": history,
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
+    req_bytes = json.dumps(
+        {
+            "url": f"{cfg.openai_base_url}/chat/completions",
+            "model": cfg.openai_model,
+            "messages": history,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req_fd = os.open(req_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(req_fd, "wb") as req_fp:
+        os.fchmod(req_fp.fileno(), 0o600)
+        req_fp.write(req_bytes)
 
     helper_script = (
-        "import json, sys, urllib.request\n"
+        "import json, os, sys, urllib.request\n"
         "from pathlib import Path\n"
         "req_data = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "api_key = os.environ.get('OPENAI_LOCAL_API_KEY', 'local-empty')\n"
         "payload = json.dumps({'model': req_data['model'], 'messages': req_data['messages']}).encode('utf-8')\n"
         "req = urllib.request.Request(\n"
         "    req_data['url'],\n"
         "    data=payload,\n"
-        "    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + req_data['api_key']},\n"
+        "    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + api_key},\n"
         "    method='POST',\n"
         ")\n"
         "with urllib.request.urlopen(req, timeout=float(sys.argv[2])) as resp:\n"
         "    body = json.loads(resp.read().decode('utf-8', 'replace'))\n"
         "choice = ((body.get('choices') or [{}])[0].get('message') or {}).get('content') or ''\n"
         "hist = list(req_data['messages']) + [{'role': 'assistant', 'content': choice}]\n"
-        "Path(sys.argv[3]).write_text(json.dumps(hist, ensure_ascii=False), encoding='utf-8')\n"
+        "hist_bytes = json.dumps(hist, ensure_ascii=False).encode('utf-8')\n"
+        "hist_fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "with os.fdopen(hist_fd, 'wb') as hist_fp:\n"
+        "    os.fchmod(hist_fp.fileno(), 0o600)\n"
+        "    hist_fp.write(hist_bytes)\n"
         "print(json.dumps({'status': 'SUCCESS', 'conversation_id': 'openai-branch', 'response': choice}, ensure_ascii=False))\n"
     )
     return [
@@ -854,10 +862,12 @@ def main(argv: list[str] | None = None) -> int:
             f"{att_block}\n{prompt}"
         )
 
+        agent_extra_env: dict[str, str] | None = None
         if backend == "agy":
             agent_argv, _settings = build_agy_command(cfg, mode, model_id, cwd, out_dir, conv_id, full_prompt)
         elif backend == "openai_local":
             agent_argv = _build_openai_local_helper_argv(cfg, job_dir, parent_id, prompt)
+            agent_extra_env = {"OPENAI_LOCAL_API_KEY": cfg.openai_api_key}
         elif backend == "custom_argv":
             agent_argv = _build_custom_argv(cfg, mode, prompt, cwd, out_dir, model_id)
         else:
@@ -872,6 +882,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout_sec=timeout_sec,
             grace_sec=cfg.stop_grace_sec,
             cancel_check_fn=is_cancelled,
+            extra_env=agent_extra_env,
         )
         elapsed = int(round(time.monotonic() - t0))
         finished_ts = time.time()

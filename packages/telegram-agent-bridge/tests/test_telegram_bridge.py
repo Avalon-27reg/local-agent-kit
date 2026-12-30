@@ -173,6 +173,7 @@ class MockOpenAiServer:
         self.delay_sec = delay_sec
         self.reply_text = reply_text
         self.requests: list[dict[str, Any]] = []
+        self.auth_headers: list[str] = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -184,6 +185,7 @@ class MockOpenAiServer:
             def do_POST(self) -> None:
                 cl = int(self.headers.get("Content-Length", "0"))
                 body = self.rfile.read(cl) if cl > 0 else b"{}"
+                outer.auth_headers.append(self.headers.get("Authorization", ""))
                 outer.requests.append(json.loads(body.decode("utf-8")))
                 if outer.delay_sec > 0:
                     time.sleep(outer.delay_sec)
@@ -1501,6 +1503,111 @@ class TelegramAgentBridgeTests(unittest.TestCase):
                 self.assertNotIn(".venv", parts, f"os.walk descended into .venv: {vr}")
                 self.assertNotIn(".git", parts, f"os.walk descended into .git: {vr}")
         finally:
+            tg.close()
+
+    def test_31_slash_forced_mode_never_hijacked_by_leading_work_or_plan_english_word(self) -> None:
+        mods = import_tg_pkg()
+        bridge = mods["bridge"]
+        runner = mods["runner"]
+
+        # (1) AGENT_ALLOW_WRITE=1: '/plan work through migration' MUST stay mode='plan' with full prompt
+        cfg_w = bridge.load_bridge_config(
+            self._base_env({"AGENT_ALLOW_WRITE": "1", "TELEGRAM_BRIDGE_RUNNER_BIN": "/bin/true"})
+        )
+        ack1 = bridge.handle_owner_text(cfg_w, "/plan work through migration")
+        self.assertIn("#1", ack1)
+        j1 = json.loads((self.state_dir / "jobs" / "1" / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(j1["mode"], "plan")
+        self.assertEqual(j1["prompt"], "work through migration")
+        cmd1, settings1 = runner.build_agy_command(
+            cfg_w,
+            j1["mode"],
+            j1["model_id"],
+            Path(j1["cwd"]),
+            self.state_dir / "jobs" / "1" / "out",
+            "",
+            j1["prompt"],
+        )
+        self.assertEqual(cmd1[1:3], ["--mode", "plan"])
+        self.assertFalse(any("command(" in r for r in settings1["permissions"]["allow"]))
+        self.assertFalse(any("write_file(" in r for r in settings1["permissions"]["allow"]))
+
+        # Mark #1 done so main chat isn't busy, then test (3): '/work plan and implement cache' -> mode='work'
+        j1["status"] = "done"
+        j1["finished_ts"] = time.time()
+        (self.state_dir / "jobs" / "1" / "job.json").write_text(json.dumps(j1), encoding="utf-8")
+
+        ack2 = bridge.handle_owner_text(cfg_w, "/work plan and implement cache")
+        self.assertIn("#2", ack2)
+        j2 = json.loads((self.state_dir / "jobs" / "2" / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(j2["mode"], "work")
+        self.assertEqual(j2["prompt"], "plan and implement cache")
+        j2["status"] = "done"
+        j2["finished_ts"] = time.time()
+        (self.state_dir / "jobs" / "2" / "job.json").write_text(json.dumps(j2), encoding="utf-8")
+
+        # (2) Default AGENT_ALLOW_WRITE=0: '/plan work out retry backoff' and '/q work through this traceback' succeed in plan mode
+        cfg_ro = bridge.load_bridge_config(self._base_env({"TELEGRAM_BRIDGE_RUNNER_BIN": "/bin/true"}))
+        bridge.handle_owner_text(cfg_ro, "/new")
+        ack3 = bridge.handle_owner_text(cfg_ro, "/plan work out retry backoff")
+        self.assertIn("#3", ack3)
+        j3 = json.loads((self.state_dir / "jobs" / "3" / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(j3["mode"], "plan")
+        self.assertEqual(j3["prompt"], "work out retry backoff")
+        j3["status"] = "done"
+        j3["finished_ts"] = time.time()
+        (self.state_dir / "jobs" / "3" / "job.json").write_text(json.dumps(j3), encoding="utf-8")
+
+        ack4 = bridge.handle_owner_text(cfg_ro, "/q work through this traceback")
+        self.assertIn("#4", ack4)
+        j4 = json.loads((self.state_dir / "jobs" / "4" / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(j4["mode"], "plan")
+        self.assertEqual(j4["backend"], "openai_local")
+        self.assertEqual(j4["prompt"], "work through this traceback")
+
+    def test_32_openai_local_api_key_is_never_persisted_to_state_dir_files(self) -> None:
+        tg = MockTelegramServer()
+        llm = MockOpenAiServer(delay_sec=0.0, reply_text="Secret-free disk check OK")
+        try:
+            mods = import_tg_pkg()
+            bridge = mods["bridge"]
+            canary_key = "sk-canary" + "-local-secret-887766"
+            env = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "OPENAI_LOCAL_BASE_URL": llm.base_url,
+                    "OPENAI_LOCAL_API_KEY": canary_key,
+                }
+            )
+            cfg = bridge.load_bridge_config(env)
+            ack = bridge.handle_owner_text(cfg, "/q verify key hygiene", spawn_env=env)
+            self.assertIn("#1", ack)
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                j = json.loads((self.state_dir / "jobs" / "1" / "job.json").read_text(encoding="utf-8"))
+                if j.get("status") == "done":
+                    break
+                time.sleep(0.04)
+            j = json.loads((self.state_dir / "jobs" / "1" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j["status"], "done")
+            self.assertEqual(llm.auth_headers, [f"Bearer {canary_key}"])
+
+            req_json_path = self.state_dir / "jobs" / "1" / "openai_request.json"
+            self.assertTrue(req_json_path.is_file())
+            self.assertEqual(req_json_path.stat().st_mode & 0o777, 0o600)
+
+            state_files = [p for p in self.state_dir.rglob("*") if p.is_file()]
+            self.assertGreaterEqual(len(state_files), 4)
+            for sf in state_files:
+                content = sf.read_text(encoding="utf-8", errors="replace")
+                self.assertNotIn(
+                    canary_key,
+                    content,
+                    f"OPENAI_LOCAL_API_KEY leaked onto disk in {sf}",
+                )
+        finally:
+            llm.close()
             tg.close()
 
 

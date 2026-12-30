@@ -428,3 +428,66 @@ test("ephemeral /_npx/ package path stages runtime into XDG_DATA_HOME/local-agen
   );
   assert.ok(fs.existsSync(customCcr.coreGatewayPlugin.modulePath));
 });
+
+test("syncRuntimePackage refuses non-empty user directories, symlinks, files, $HOME, and PKG_ROOT ancestors without deleting user data", () => {
+  // (a) Non-empty user directory with my-script.py must exit 2 without stack trace and preserve my-script.py
+  const userToolsDir = path.join(ws.root, "existing-user-tools");
+  fs.mkdirSync(userToolsDir, { recursive: true });
+  const userScript = path.join(userToolsDir, "my-script.py");
+  fs.writeFileSync(userScript, "print('precious user work')\n", "utf8");
+
+  for (const cmdArgs of [
+    ["print-ccr-config", "--install-dir", userToolsDir],
+    ["install-systemd", "--target-dir", path.join(ws.root, "blocked-units"), "--install-dir", userToolsDir]
+  ]) {
+    const res = runCli(cmdArgs);
+    assert.equal(res.status, 2, `Expected exit 2 for ${cmdArgs.join(" ")}, got ${res.status}: ${res.stderr}`);
+    assert.doesNotMatch(res.stderr, /^\s*at\s+/m);
+    assert.ok(fs.existsSync(userScript), "User file my-script.py must NOT be deleted!");
+    assert.equal(fs.readFileSync(userScript, "utf8"), "print('precious user work')\n");
+  }
+
+  // (b) Regular file, symlink, $HOME, and parent of PKG_ROOT must all fail-closed with exit 2
+  const regularFileTarget = path.join(ws.root, "plain-file-target");
+  fs.writeFileSync(regularFileTarget, "not a dir\n", "utf8");
+  const emptyRealDir = path.join(ws.root, "real-dir-for-link");
+  fs.mkdirSync(emptyRealDir, { recursive: true });
+  const symlinkTarget = path.join(ws.root, "symlink-install-dir");
+  fs.symlinkSync(emptyRealDir, symlinkTarget);
+
+  for (const forbiddenDir of [
+    regularFileTarget,
+    symlinkTarget,
+    ws.home,
+    path.dirname(REPO_ROOT),
+    path.join(REPO_ROOT, "packages")
+  ]) {
+    const res = runCli(["print-ccr-config", "--install-dir", forbiddenDir]);
+    assert.equal(res.status, 2, `Expected exit 2 for forbidden --install-dir=${forbiddenDir}, got ${res.status}`);
+    assert.doesNotMatch(res.stderr, /^\s*at\s+/m);
+  }
+
+  // (c) Re-running over a valid local-agent-kit runtime dir succeeds (exit 0), unless a foreign file was placed inside
+  const managedDir = path.join(ws.root, "managed-lak-runtime");
+  const firstRun = runCli(["print-ccr-config", "--install-dir", managedDir]);
+  assert.equal(firstRun.status, 0, firstRun.stderr);
+  assert.ok(fs.existsSync(path.join(managedDir, ".local-agent-kit-runtime.json")));
+
+  const secondRun = runCli([
+    "install-systemd",
+    "--target-dir",
+    path.join(ws.root, "managed-units"),
+    "--install-dir",
+    managedDir,
+    "--env-path",
+    path.join(ws.root, "managed.env")
+  ]);
+  assert.equal(secondRun.status, 0, secondRun.stderr);
+
+  const preciousInside = path.join(managedDir, "precious.txt");
+  fs.writeFileSync(preciousInside, "keep me safe\n", "utf8");
+  const thirdRunBlocked = runCli(["print-ccr-config", "--install-dir", managedDir]);
+  assert.equal(thirdRunBlocked.status, 2, "Must refuse overwrite when foreign file exists inside managed dir");
+  assert.doesNotMatch(thirdRunBlocked.stderr, /^\s*at\s+/m);
+  assert.equal(fs.readFileSync(preciousInside, "utf8"), "keep me safe\n");
+});

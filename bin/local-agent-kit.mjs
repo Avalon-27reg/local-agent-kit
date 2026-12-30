@@ -130,14 +130,137 @@ export function defaultStableInstallDir() {
   return path.resolve(baseData, "local-agent-kit");
 }
 
+const RUNTIME_MARKER_FILE = ".local-agent-kit-runtime.json";
+const ALLOWED_RUNTIME_ROOT_ENTRIES = new Set([
+  "bin",
+  "packages",
+  "systemd",
+  "package.json",
+  "LICENSE",
+  "CREDITS.md",
+  ".env.example",
+  "workspaces.example.json",
+  RUNTIME_MARKER_FILE
+]);
+
+function resolveWithExistingParent(targetPath) {
+  let cur = path.resolve(targetPath);
+  const tail = [];
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+  return path.join(tryRealpath(cur), ...tail);
+}
+
+function isOwnedRuntimeDirectory(dirPath, entries) {
+  if (entries.some((entry) => !ALLOWED_RUNTIME_ROOT_ENTRIES.has(entry))) {
+    return false;
+  }
+
+  const markerPath = path.join(dirPath, RUNTIME_MARKER_FILE);
+  try {
+    const markerStat = fs.lstatSync(markerPath);
+    if (!markerStat.isSymbolicLink() && markerStat.isFile()) {
+      const parsedMarker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+      if (parsedMarker && parsedMarker.managedBy === "local-agent-kit") {
+        return true;
+      }
+    }
+  } catch {
+    // Fall through to package.json check
+  }
+
+  const pkgJsonPath = path.join(dirPath, "package.json");
+  try {
+    const pkgStat = fs.lstatSync(pkgJsonPath);
+    if (!pkgStat.isSymbolicLink() && pkgStat.isFile()) {
+      const parsedPkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      if (parsedPkg && parsedPkg.name === "local-agent-kit") {
+        return true;
+      }
+    }
+  } catch {
+    // Unreadable or invalid package.json means directory is not owned
+  }
+
+  return false;
+}
+
 function syncRuntimePackage(srcRoot, destRoot) {
   const resolvedSrc = path.resolve(srcRoot);
   const resolvedDest = path.resolve(destRoot);
-  if (resolvedSrc === resolvedDest) {
+
+  if (path.parse(resolvedDest).root === resolvedDest) {
+    failUsage(`Refusing to use filesystem root '${resolvedDest}' as --install-dir.`);
+  }
+
+  const forbiddenExactDirs = new Set([
+    path.resolve(os.tmpdir()),
+    tryRealpath(os.tmpdir()),
+    path.resolve(os.homedir()),
+    tryRealpath(os.homedir())
+  ]);
+  const envHome = (process.env.HOME || "").trim();
+  if (envHome) {
+    forbiddenExactDirs.add(path.resolve(envHome));
+    forbiddenExactDirs.add(tryRealpath(envHome));
+  }
+
+  if (forbiddenExactDirs.has(resolvedDest)) {
+    failUsage(
+      `Refusing broad directory '${resolvedDest}' for --install-dir. Specify a dedicated subdirectory such as '${path.join(resolvedDest, "local-agent-kit")}'.`
+    );
+  }
+
+  let destStat = null;
+  try {
+    destStat = fs.lstatSync(resolvedDest);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      failUsage(`Cannot inspect --install-dir '${resolvedDest}': ${err ? err.message : "unknown error"}`);
+    }
+  }
+
+  if (destStat) {
+    if (destStat.isSymbolicLink() || !destStat.isDirectory()) {
+      failUsage(`--install-dir '${resolvedDest}' must be a regular directory (symlinks and files are refused).`);
+    }
+  }
+
+  const canonSrc = tryRealpath(resolvedSrc);
+  const canonDest = destStat ? tryRealpath(resolvedDest) : resolveWithExistingParent(resolvedDest);
+
+  if (path.parse(canonDest).root === canonDest || forbiddenExactDirs.has(canonDest)) {
+    failUsage(
+      `Refusing broad directory '${resolvedDest}' for --install-dir. Specify a dedicated subdirectory such as '${path.join(resolvedDest, "local-agent-kit")}'.`
+    );
+  }
+
+  if (resolvedSrc === resolvedDest || (destStat && canonSrc === canonDest)) {
     return resolvedDest;
   }
-  if (fs.existsSync(resolvedDest) && tryRealpath(resolvedSrc) === tryRealpath(resolvedDest)) {
-    return resolvedDest;
+
+  if (
+    isInsideDir(resolvedSrc, resolvedDest) ||
+    isInsideDir(resolvedDest, resolvedSrc) ||
+    isInsideDir(canonSrc, canonDest) ||
+    isInsideDir(canonDest, canonSrc)
+  ) {
+    failUsage(
+      `--install-dir '${resolvedDest}' must not be an ancestor or subdirectory of active package root '${resolvedSrc}'.`
+    );
+  }
+
+  if (destStat) {
+    const existingEntries = fs.readdirSync(resolvedDest);
+    if (existingEntries.length > 0 && !isOwnedRuntimeDirectory(resolvedDest, existingEntries)) {
+      failUsage(
+        `Refusing to overwrite non-empty directory '${resolvedDest}' because it contains user or non-runtime files. Specify a dedicated subdirectory such as '${path.join(resolvedDest, "local-agent-kit")}'.`
+      );
+    }
   }
 
   const parentDir = path.dirname(resolvedDest);
@@ -167,6 +290,11 @@ function syncRuntimePackage(srcRoot, destRoot) {
         }
       });
     }
+    fs.writeFileSync(
+      path.join(stageDir, RUNTIME_MARKER_FILE),
+      `${JSON.stringify({ managedBy: "local-agent-kit", version: VERSION })}\n`,
+      { encoding: "utf8", mode: 0o644 }
+    );
     const stagedCli = path.join(stageDir, "bin", "local-agent-kit.mjs");
     if (fs.existsSync(stagedCli)) {
       fs.chmodSync(stagedCli, 0o755);

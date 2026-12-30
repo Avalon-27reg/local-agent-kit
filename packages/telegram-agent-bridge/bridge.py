@@ -1134,6 +1134,7 @@ def _parse_inline_modifiers(
     base_mode: str,
     base_workspace: str,
     base_model: str,
+    allow_mode_token: bool = True,
 ) -> tuple[str | None, str, str, str, bool, bool, str]:
     mode = base_mode
     ws = base_workspace
@@ -1151,7 +1152,7 @@ def _parse_inline_modifiers(
         if tail.startswith("\n"):
             tail = tail[1:]
         low = tok.lower()
-        if low in {"plan", "work"} and tail.strip():
+        if allow_mode_token and low in {"plan", "work"} and tail.strip():
             if low == "work" and not cfg.allow_write:
                 return _write_blocked_message(cfg), mode, ws, model_key, False, False, ""
             mode = low
@@ -1409,10 +1410,19 @@ def _dispatch_task(
     base_model = str(scope.get("model") or "neon")
 
     err, mode, ws_name, model_key, explicit_ws, explicit_mode, prompt = _parse_inline_modifiers(
-        cfg, text, base_mode, base_ws, base_model
+        cfg,
+        text,
+        base_mode,
+        base_ws,
+        base_model,
+        allow_mode_token=(forced_mode is None),
     )
     if err:
         return err
+    if forced_mode is not None:
+        mode = forced_mode
+        if mode != "plan" and not cfg.allow_write:
+            return _write_blocked_message(cfg)
 
     has_explicit_mode = (forced_mode is not None) or explicit_mode
     default_scope_backend = "openai_local" if scope.get("target") == "qwen" else cfg.backend
