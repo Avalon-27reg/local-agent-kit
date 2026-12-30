@@ -606,6 +606,40 @@ def update_state_on_finish(
         bridge.save_state_unlocked(cfg, st)
 
 
+def _safe_update_state_before_terminal(
+    cfg: bridge.BridgeRuntimeConfig,
+    scope_key: str,
+    job_id: str,
+    new_cid: str,
+    finished_ts: float,
+    *,
+    job_backend: str,
+    final_status: str,
+    prev_active_job_id: str,
+    prev_active_updated_ts: float,
+    prev_last_job_id: str,
+) -> None:
+    try:
+        update_state_on_finish(
+            cfg,
+            scope_key,
+            job_id,
+            new_cid,
+            finished_ts,
+            job_backend=job_backend,
+            final_status=final_status,
+            prev_active_job_id=prev_active_job_id,
+            prev_active_updated_ts=prev_active_updated_ts,
+            prev_last_job_id=prev_last_job_id,
+        )
+    except Exception as state_err:
+        print(
+            f"[telegram-agent-bridge] state update warning for job #{job_id}: "
+            f"{bridge.mask_token(str(state_err), cfg.bot_token)}",
+            file=sys.stderr,
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if not args:
@@ -668,17 +702,9 @@ def main(argv: list[str] | None = None) -> int:
         # Immediate pre-start cancellation check right after acquiring job.lock
         if is_cancelled():
             stop_ts = time.time()
-            _sync_job_fields(
-                job_dir,
-                job,
-                {
-                    "status": "stopped",
-                    "finished_at": bridge.utc_now_str(),
-                    "finished_ts": stop_ts,
-                    "pid": None,
-                },
-            )
-            update_state_on_finish(
+            msg = f"Job #{job_id} stopped before execution." if cfg.lang == "en" else f"Задача #{job_id} остановлена до запуска."
+            (job_dir / "response.md").write_text(msg + "\n", encoding="utf-8")
+            _safe_update_state_before_terminal(
                 cfg,
                 scope_key,
                 job_id,
@@ -690,8 +716,16 @@ def main(argv: list[str] | None = None) -> int:
                 prev_active_updated_ts=prev_active_ts,
                 prev_last_job_id=prev_last_id,
             )
-            msg = f"Job #{job_id} stopped before execution." if cfg.lang == "en" else f"Задача #{job_id} остановлена до запуска."
-            (job_dir / "response.md").write_text(msg + "\n", encoding="utf-8")
+            _sync_job_fields(
+                job_dir,
+                job,
+                {
+                    "status": "stopped",
+                    "finished_at": bridge.utc_now_str(),
+                    "finished_ts": stop_ts,
+                    "pid": None,
+                },
+            )
             deliver_text_response(cfg, msg, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
             return 1
 
@@ -704,18 +738,8 @@ def main(argv: list[str] | None = None) -> int:
                 else f"Задача #{job_id} заблокирована защитой раннера: режим {mode!r} требует AGENT_ALLOW_WRITE=1."
             )
             err_ts = time.time()
-            _sync_job_fields(
-                job_dir,
-                job,
-                {
-                    "status": "error",
-                    "finished_at": bridge.utc_now_str(),
-                    "finished_ts": err_ts,
-                    "pid": None,
-                    "error": err_msg,
-                },
-            )
-            update_state_on_finish(
+            (job_dir / "response.md").write_text(err_msg + "\n", encoding="utf-8")
+            _safe_update_state_before_terminal(
                 cfg,
                 scope_key,
                 job_id,
@@ -727,7 +751,17 @@ def main(argv: list[str] | None = None) -> int:
                 prev_active_updated_ts=prev_active_ts,
                 prev_last_job_id=prev_last_id,
             )
-            (job_dir / "response.md").write_text(err_msg + "\n", encoding="utf-8")
+            _sync_job_fields(
+                job_dir,
+                job,
+                {
+                    "status": "error",
+                    "finished_at": bridge.utc_now_str(),
+                    "finished_ts": err_ts,
+                    "pid": None,
+                    "error": err_msg,
+                },
+            )
             deliver_text_response(cfg, err_msg, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
             return bridge.EX_CONFIG
 
@@ -771,16 +805,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if stt_canc or is_cancelled():
                 stt_stop_ts = time.time()
-                _sync_job_fields(
-                    job_dir,
-                    job,
-                    {
-                        "status": "stopped",
-                        "finished_ts": stt_stop_ts,
-                        "pid": None,
-                    },
-                )
-                update_state_on_finish(
+                _safe_update_state_before_terminal(
                     cfg,
                     scope_key,
                     job_id,
@@ -791,6 +816,15 @@ def main(argv: list[str] | None = None) -> int:
                     prev_active_job_id=prev_active_id,
                     prev_active_updated_ts=prev_active_ts,
                     prev_last_job_id=prev_last_id,
+                )
+                _sync_job_fields(
+                    job_dir,
+                    job,
+                    {
+                        "status": "stopped",
+                        "finished_ts": stt_stop_ts,
+                        "pid": None,
+                    },
                 )
                 return 1
             stt_err_msg = ""
@@ -823,18 +857,8 @@ def main(argv: list[str] | None = None) -> int:
                     else f"Job #{job_id}: voice transcription failed ({stt_err_msg})."
                 )
                 stt_fail_ts = time.time()
-                _sync_job_fields(
-                    job_dir,
-                    job,
-                    {
-                        "status": "error",
-                        "error": fail_text,
-                        "finished_at": bridge.utc_now_str(),
-                        "finished_ts": stt_fail_ts,
-                        "pid": None,
-                    },
-                )
-                update_state_on_finish(
+                (job_dir / "response.md").write_text(fail_text + "\n", encoding="utf-8")
+                _safe_update_state_before_terminal(
                     cfg,
                     scope_key,
                     job_id,
@@ -846,7 +870,17 @@ def main(argv: list[str] | None = None) -> int:
                     prev_active_updated_ts=prev_active_ts,
                     prev_last_job_id=prev_last_id,
                 )
-                (job_dir / "response.md").write_text(fail_text + "\n", encoding="utf-8")
+                _sync_job_fields(
+                    job_dir,
+                    job,
+                    {
+                        "status": "error",
+                        "error": fail_text,
+                        "finished_at": bridge.utc_now_str(),
+                        "finished_ts": stt_fail_ts,
+                        "pid": None,
+                    },
+                )
                 deliver_text_response(cfg, fail_text, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
                 return 1
 
@@ -951,9 +985,8 @@ def main(argv: list[str] | None = None) -> int:
         }
         if final_status == "error":
             final_updates["error"] = body
-        _sync_job_fields(job_dir, job, final_updates)
 
-        update_state_on_finish(
+        _safe_update_state_before_terminal(
             cfg,
             scope_key,
             job_id,
@@ -965,6 +998,7 @@ def main(argv: list[str] | None = None) -> int:
             prev_active_updated_ts=prev_active_ts,
             prev_last_job_id=prev_last_id,
         )
+        _sync_job_fields(job_dir, job, final_updates)
 
         full_message = f"{header}\n\n{body}"
         deliver_text_response(cfg, full_message, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
@@ -977,6 +1011,26 @@ def main(argv: list[str] | None = None) -> int:
             else f"Job #{job_id} failed: {safe_err}"
         )
         exc_ts = time.time()
+        try:
+            (job_dir / "response.md").write_text(err_text + "\n", encoding="utf-8")
+        except OSError as resp_err:
+            print(
+                f"[telegram-agent-bridge] response write error for job #{job_id}: "
+                f"{bridge.mask_token(str(resp_err), cfg.bot_token)}",
+                file=sys.stderr,
+            )
+        _safe_update_state_before_terminal(
+            cfg,
+            scope_key,
+            job_id,
+            "",
+            exc_ts,
+            job_backend=backend,
+            final_status="error",
+            prev_active_job_id=prev_active_id,
+            prev_active_updated_ts=prev_active_ts,
+            prev_last_job_id=prev_last_id,
+        )
         if isinstance(job, dict) and job:
             _sync_job_fields(
                 job_dir,
@@ -990,19 +1044,6 @@ def main(argv: list[str] | None = None) -> int:
                     "pid": None,
                 },
             )
-        update_state_on_finish(
-            cfg,
-            scope_key,
-            job_id,
-            "",
-            exc_ts,
-            job_backend=backend,
-            final_status="error",
-            prev_active_job_id=prev_active_id,
-            prev_active_updated_ts=prev_active_ts,
-            prev_last_job_id=prev_last_id,
-        )
-        (job_dir / "response.md").write_text(err_text + "\n", encoding="utf-8")
         deliver_text_response(cfg, err_text, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
         return bridge.EX_CONFIG if isinstance(exc, bridge.ConfigError) else 1
     finally:

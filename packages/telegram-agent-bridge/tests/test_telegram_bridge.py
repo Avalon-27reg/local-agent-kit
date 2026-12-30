@@ -1610,6 +1610,136 @@ class TelegramAgentBridgeTests(unittest.TestCase):
             llm.close()
             tg.close()
 
+    def test_33_runner_updates_state_before_publishing_terminal_job_status(self) -> None:
+        from unittest import mock
+
+        tg = MockTelegramServer()
+        try:
+            mods = import_tg_pkg()
+            bridge = mods["bridge"]
+            runner = mods["runner"]
+
+            ok_agy = self.root / "ok_agy_order.py"
+            ok_agy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'status': 'SUCCESS', 'conversation_id': 'conv-order-1', 'response': 'ok'}))\n",
+                encoding="utf-8",
+            )
+            ok_agy.chmod(0o755)
+
+            fail_agy = self.root / "fail_agy_order.py"
+            fail_agy.write_text(
+                "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('failed\\n')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fail_agy.chmod(0o755)
+
+            base_env = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "AGENT_BACKEND": "agy",
+                    "TELEGRAM_BRIDGE_RUNNER_BIN": "/bin/true",
+                }
+            )
+            cfg = bridge.load_bridge_config(base_env)
+
+            observed_active_on_terminal_sync: dict[str, tuple[str, float]] = {}
+            real_sync = runner._sync_job_fields
+            terminal_statuses = {"done", "error", "stopped", "timeout"}
+
+            def spy_sync(job_dir: Path, job: dict[str, Any], updates: Any) -> dict[str, Any]:
+                st_val = updates.get("status") if isinstance(updates, dict) else None
+                if st_val in terminal_statuses:
+                    state_now = json.loads((self.state_dir / "state.json").read_text(encoding="utf-8"))
+                    sc_main = state_now["scopes"]["main"]
+                    observed_active_on_terminal_sync[job_dir.name] = (
+                        str(sc_main.get("active_job_id") or ""),
+                        float(sc_main.get("active_updated_ts") or 0.0),
+                    )
+                return real_sync(job_dir, job, updates)
+
+            def run_runner_in_process(job_id: str, agy_bin: Path, allow_write: str = "0") -> int:
+                run_env = self._base_env(
+                    {
+                        "TELEGRAM_API_BASE": tg.api_base,
+                        "AGENT_BACKEND": "agy",
+                        "AGY_BIN": str(agy_bin),
+                        "AGENT_ALLOW_WRITE": allow_write,
+                    }
+                )
+                with mock.patch.dict(os.environ, run_env, clear=True):
+                    with mock.patch.object(runner, "_sync_job_fields", side_effect=spy_sync):
+                        return runner.main([job_id])
+
+            # 1) 'done' path: job #1 updates active_updated_ts >= finished_ts BEFORE terminal job.json write
+            ack1 = bridge.handle_owner_text(cfg, "first successful run")
+            self.assertIn("#1", ack1)
+            j1_before = json.loads((self.state_dir / "jobs" / "1" / "job.json").read_text(encoding="utf-8"))
+            spawn_ts_1 = float(
+                json.loads((self.state_dir / "state.json").read_text(encoding="utf-8"))["scopes"]["main"][
+                    "active_updated_ts"
+                ]
+            )
+            time.sleep(0.02)
+            rc1 = run_runner_in_process("1", ok_agy)
+            self.assertEqual(rc1, 0)
+            self.assertEqual(j1_before["status"], "starting")
+            act_id_1, act_ts_1 = observed_active_on_terminal_sync["1"]
+            self.assertEqual(act_id_1, "1")
+            self.assertGreater(
+                act_ts_1,
+                spawn_ts_1,
+                "update_state_on_finish must update active_updated_ts BEFORE publishing status='done' to job.json",
+            )
+
+            # 2) 'error' path (agent non-zero exit): active_job_id must already be rolled back from '2' to '1' BEFORE status='error'
+            ack2 = bridge.handle_owner_text(cfg, "second failing run")
+            self.assertIn("#2", ack2)
+            self.assertEqual(
+                json.loads((self.state_dir / "state.json").read_text(encoding="utf-8"))["scopes"]["main"]["active_job_id"],
+                "2",
+            )
+            rc2 = run_runner_in_process("2", fail_agy)
+            self.assertEqual(rc2, 1)
+            act_id_2, _ = observed_active_on_terminal_sync["2"]
+            self.assertEqual(
+                act_id_2,
+                "1",
+                "state.json active_job_id must already be rolled back from '2' to '1' BEFORE publishing status='error'",
+            )
+
+            # 3) 'stopped' path (pre-start cancel.flag): active_job_id must already be rolled back from '3' to '1' BEFORE status='stopped'
+            ack3 = bridge.handle_owner_text(cfg, "third pre-cancelled run")
+            self.assertIn("#3", ack3)
+            (self.state_dir / "jobs" / "3" / "cancel.flag").write_text("1", encoding="utf-8")
+            rc3 = run_runner_in_process("3", ok_agy)
+            self.assertEqual(rc3, 1)
+            act_id_3, _ = observed_active_on_terminal_sync["3"]
+            self.assertEqual(
+                act_id_3,
+                "1",
+                "state.json active_job_id must already be rolled back from '3' to '1' BEFORE publishing status='stopped'",
+            )
+
+            # 4) 'except ConfigError' path (invalid cwd outside ALLOWED_WORKSPACES): rolled back BEFORE status='error'
+            ack4 = bridge.handle_owner_text(cfg, "fourth config-error run")
+            self.assertIn("#4", ack4)
+            j4_path = self.state_dir / "jobs" / "4" / "job.json"
+            j4_data = json.loads(j4_path.read_text(encoding="utf-8"))
+            j4_data["cwd"] = str(self.root)
+            j4_path.write_text(json.dumps(j4_data), encoding="utf-8")
+            rc4 = run_runner_in_process("4", ok_agy)
+            self.assertEqual(rc4, 78)
+            act_id_4, _ = observed_active_on_terminal_sync["4"]
+            self.assertEqual(
+                act_id_4,
+                "1",
+                "state.json active_job_id must already be rolled back from '4' to '1' BEFORE publishing ConfigError status='error'",
+            )
+        finally:
+            tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()
