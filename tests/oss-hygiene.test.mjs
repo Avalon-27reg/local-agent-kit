@@ -54,34 +54,44 @@ test("0 U+2014 across repository and 100% structural parity across 4-language RE
     assert.match(text, /^\[.+\]\(#.+\)\s+·\s+\[.+\]\(#.+\)/m, `${name} must include quick-nav anchor bar`);
     assert.match(text, /https:\/\/github\.com\/Avalon-27reg\/shipsense/);
     assert.match(text, /https:\/\/github\.com\/Avalon-27reg\/shipqueue/);
+    assert.match(text, /https:\/\/github\.com\/Avalon-27reg\/ship-bench/);
+    assert.match(text, /https:\/\/github\.com\/Avalon-27reg\/founder-mastery/);
+    assert.match(text, /https:\/\/github\.com\/Avalon-27reg\/shipgraphic/);
     assert.match(text, /ShipBench/);
     assert.match(text, /Founder-Mastery/);
     assert.match(text, /ShipGraphic/);
     assert.match(text, /Local-Agent-Kit/);
     assert.match(text, /npx --yes github:Avalon-27reg\/local-agent-kit/);
     assert.doesNotMatch(text, /npx(?:\s+--yes)?\s+local-agent-kit\b/, `${name} must not advertise bare npx local-agent-kit`);
-    assert.doesNotMatch(
-      text,
-      /https:\/\/github\.com\/Avalon-27reg\/(?:ship-bench|founder-mastery|shipgraphic)\b/i,
-      `${name} must not link to unreleased companion repo URLs`
-    );
 
-    if (name === "README.md") {
+    if (name !== "README.ru.md") {
       const withoutSwitcher = lines.slice(1).join("\n");
-      assert.doesNotMatch(withoutSwitcher, /[\u0400-\u04FF]/, "README.md body must contain 0 Cyrillic");
+      assert.doesNotMatch(withoutSwitcher, /[\u0400-\u04FF]/, `${name} body must contain 0 Cyrillic`);
     }
 
+    const h1Count = (text.match(/^#\s+/gm) || []).length;
     const h2Count = (text.match(/^##\s+/gm) || []).length;
+    const h3Count = (text.match(/^###\s+/gm) || []).length;
     const fenceCount = (text.match(/^```/gm) || []).length;
     const tableRowCount = (text.match(/^\s*\|.*\|\s*$/gm) || []).length;
-    structureCounts.push({ name, h2Count, fenceCount, tableRowCount });
+    structureCounts.push({ name, h1Count, h2Count, h3Count, fenceCount, tableRowCount });
   }
 
   for (const item of structureCounts) {
     assert.equal(
+      item.h1Count,
+      structureCounts[0].h1Count,
+      `${item.name} H1 count (${item.h1Count}) differs from README.md (${structureCounts[0].h1Count})`
+    );
+    assert.equal(
       item.h2Count,
       structureCounts[0].h2Count,
       `${item.name} H2 count (${item.h2Count}) differs from README.md (${structureCounts[0].h2Count})`
+    );
+    assert.equal(
+      item.h3Count,
+      structureCounts[0].h3Count,
+      `${item.name} H3 count (${item.h3Count}) differs from README.md (${structureCounts[0].h3Count})`
     );
     assert.equal(
       item.fenceCount,

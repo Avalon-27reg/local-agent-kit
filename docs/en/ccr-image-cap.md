@@ -22,7 +22,7 @@
 
 ## Configuration in Claude Code Router v3
 
-Print the ready-to-use configuration fragment for your installed package path:
+Print the ready-to-use configuration fragment for your installed package path (when invoked from an ephemeral `npx` cache, runtime files are automatically staged into `${XDG_DATA_HOME:-~/.local/share}/local-agent-kit` or `--install-dir <dir>` so `modulePath` remains stable across cache cleanups):
 
 ```bash
 npx --yes github:Avalon-27reg/local-agent-kit print-ccr-config

@@ -20,7 +20,7 @@
 
 ## Chat Commands & Branching Workflow
 
-Configure `.env` (`chmod 600`) and launch the standalone poller:
+Configure `.env` (`chmod 600`) and launch the standalone poller (or install `systemd --user` units via `install-systemd`, which automatically stages ephemeral `npx` runs into `${XDG_DATA_HOME:-~/.local/share}/local-agent-kit` or `--install-dir <dir>`):
 
 ```bash
 export OWNER_TELEGRAM_ID="123456789"

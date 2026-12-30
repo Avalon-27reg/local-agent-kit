@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +34,25 @@ SEND_DOC_THRESHOLD_BYTES = 10 * 1024 * 1024
 INBOX_TTL_SEC = 600
 INBOX_CLEANUP_DAYS = 7
 STARTING_GRACE_SEC = 90.0
+GET_FILE_MAX_DEPTH = 5
+GET_FILE_MAX_VISITED = 5000
+
+GET_FILE_PRUNED_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "__pycache__",
+        "venv",
+        ".venv",
+        ".tox",
+        ".mypy_cache",
+        ".pytest_cache",
+        "dist",
+        "build",
+        ".next",
+        "target",
+    }
+)
 
 FORBIDDEN_EXACT_SEGMENTS = {
     ".env",
@@ -409,6 +428,59 @@ def state_lock(state_dir: Path) -> Iterator[None]:
             fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def job_meta_lock(job_dir: Path) -> Iterator[None]:
+    """Serializes reads and writes of `job.json` via `job_meta.lock` (never touching runner's `job.lock`)."""
+    job_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = job_dir / "job_meta.lock"
+    with open(lock_file, "a+", encoding="utf-8") as fp:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+
+
+def save_job_json(job_dir: Path, data: Mapping[str, Any]) -> dict[str, Any]:
+    snapshot = dict(data)
+    with job_meta_lock(job_dir):
+        atomic_write_json(job_dir / "job.json", snapshot)
+    return snapshot
+
+
+def update_job_json(
+    job_dir: Path,
+    mutator_fn: Callable[[dict[str, Any]], Any],
+) -> dict[str, Any] | None:
+    jf = job_dir / "job.json"
+    if not jf.is_file():
+        return None
+    with job_meta_lock(job_dir):
+        if not jf.is_file():
+            return None
+        try:
+            current = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(current, dict):
+            return None
+        before_serialized = json.dumps(current, ensure_ascii=False, sort_keys=True)
+        mutator_fn(current)
+        after_serialized = json.dumps(current, ensure_ascii=False, sort_keys=True)
+        if after_serialized != before_serialized:
+            atomic_write_json(jf, current)
+        return current
+
+
+def _attach_spawned_runner_pid(job_dir: Path, proc_pid: int) -> dict[str, Any] | None:
+    def _mutate(cur: dict[str, Any]) -> None:
+        if cur.get("status") == "starting":
+            cur["pid"] = proc_pid
+            cur["pgid"] = proc_pid
+
+    return update_job_json(job_dir, _mutate)
+
+
 def _default_state_dict(cfg: BridgeRuntimeConfig) -> dict[str, Any]:
     return {
         "default_workspace": cfg.default_workspace,
@@ -652,24 +724,20 @@ def _job_is_busy(job: Mapping[str, Any]) -> bool:
 
 
 def load_job(cfg: BridgeRuntimeConfig, job_id: str) -> dict[str, Any] | None:
-    jf = cfg.state_dir / "jobs" / str(job_id) / "job.json"
+    job_dir = cfg.state_dir / "jobs" / str(job_id)
+    jf = job_dir / "job.json"
     if not jf.is_file():
         return None
-    try:
-        job = json.loads(jf.read_text(encoding="utf-8"))
-        if not isinstance(job, dict):
-            return None
+
+    def _refresh_stale(job: dict[str, Any]) -> None:
         if job.get("status") == "running" and not _job_is_busy(job):
             job["status"] = "interrupted"
-            atomic_write_json(jf, job)
         elif job.get("status") == "starting":
             created_ts = float(job.get("created_ts") or 0)
             if not pid_is_alive(job.get("pid")) and created_ts and (time.time() - created_ts) > STARTING_GRACE_SEC:
                 job["status"] = "interrupted"
-                atomic_write_json(jf, job)
-        return job
-    except (OSError, ValueError):
-        return None
+
+    return update_job_json(job_dir, _refresh_stale)
 
 
 def list_all_jobs(cfg: BridgeRuntimeConfig) -> list[dict[str, Any]]:
@@ -914,21 +982,42 @@ def _handle_get_file(cfg: BridgeRuntimeConfig, query: str, thread_id: str) -> st
         if not candidates:
             ql = q.lower()
             for ws_root in cfg.workspaces.values():
-                for p in ws_root.rglob("*"):
+                visited_files = 0
+                budget_exhausted = False
+                for root_str, dirs, files in os.walk(ws_root, topdown=True, followlinks=False):
+                    root_path = Path(root_str)
                     try:
-                        rel = p.relative_to(ws_root)
+                        rel_dir = root_path.relative_to(ws_root)
                     except ValueError:
+                        dirs[:] = []
                         continue
-                    if len(rel.parts) > 5:
-                        continue
-                    if any(seg in {"node_modules", "__pycache__", ".git", "venv"} for seg in rel.parts):
-                        continue
-                    if p.is_file() and ql in p.name.lower() and is_safe_send_path(p, cfg.workspaces):
-                        rp = p.resolve()
-                        if rp not in candidates:
-                            candidates.append(rp)
-                        if len(candidates) >= 8:
+                    if len(rel_dir.parts) >= GET_FILE_MAX_DEPTH - 1:
+                        dirs[:] = []
+                    else:
+                        dirs[:] = sorted(
+                            d
+                            for d in dirs
+                            if d.lower() not in GET_FILE_PRUNED_DIRS
+                            and d.lower() not in FORBIDDEN_EXACT_SEGMENTS
+                            and not d.lower().startswith(".env")
+                        )
+                    for fname in sorted(files):
+                        visited_files += 1
+                        if visited_files > GET_FILE_MAX_VISITED:
+                            budget_exhausted = True
                             break
+                        if ql not in fname.lower():
+                            continue
+                        cand_path = root_path / fname
+                        if is_safe_send_path(cand_path, cfg.workspaces):
+                            rp = cand_path.resolve()
+                            if rp not in candidates:
+                                candidates.append(rp)
+                            if len(candidates) >= 8:
+                                break
+                    if budget_exhausted or len(candidates) >= 8:
+                        dirs[:] = []
+                        break
                 if len(candidates) >= 8:
                     break
 
@@ -1021,12 +1110,14 @@ def stop_single_job(cfg: BridgeRuntimeConfig, job_id: str) -> tuple[bool, str]:
         except OSError:
             pass
 
-    latest = load_job(cfg, job_id) or job
-    if latest.get("status") in {"starting", "running", "interrupted"}:
-        latest["status"] = "stopped"
-        latest["finished_ts"] = time.time()
-        latest["pid"] = None
-        atomic_write_json(jf, latest)
+    def _mark_stopped(cur: dict[str, Any]) -> None:
+        if cur.get("status") in {"starting", "running", "interrupted"}:
+            cur["status"] = "stopped"
+            cur["finished_ts"] = time.time()
+            cur["pid"] = None
+            cur["child_pgid"] = None
+
+    latest = update_job_json(job_dir, _mark_stopped) or job
 
     if not was_active and latest.get("status") not in {"stopped"}:
         return False, _msg(
@@ -1043,7 +1134,7 @@ def _parse_inline_modifiers(
     base_mode: str,
     base_workspace: str,
     base_model: str,
-) -> tuple[str | None, str, str, str, bool, str]:
+) -> tuple[str | None, str, str, str, bool, bool, str]:
     mode = base_mode
     ws = base_workspace
     model_key = base_model
@@ -1062,7 +1153,7 @@ def _parse_inline_modifiers(
         low = tok.lower()
         if low in {"plan", "work"} and tail.strip():
             if low == "work" and not cfg.allow_write:
-                return _write_blocked_message(cfg), mode, ws, model_key, False, ""
+                return _write_blocked_message(cfg), mode, ws, model_key, False, False, ""
             mode = low
             explicit_mode = True
             remaining = tail
@@ -1075,6 +1166,7 @@ def _parse_inline_modifiers(
                     mode,
                     ws,
                     model_key,
+                    False,
                     False,
                     "",
                 )
@@ -1091,6 +1183,7 @@ def _parse_inline_modifiers(
                     ws,
                     model_key,
                     False,
+                    False,
                     "",
                 )
             model_key = mk
@@ -1099,10 +1192,9 @@ def _parse_inline_modifiers(
             break
 
     if mode == "work" and not cfg.allow_write:
-        return _write_blocked_message(cfg), mode, ws, model_key, False, ""
+        return _write_blocked_message(cfg), mode, ws, model_key, False, False, ""
 
-    _ = explicit_mode
-    return None, mode, ws, model_key, explicit_ws, remaining.strip()
+    return None, mode, ws, model_key, explicit_ws, explicit_mode, remaining.strip()
 
 
 def _extract_explicit_branch(text: str) -> tuple[str, str]:
@@ -1162,18 +1254,21 @@ def _spawn_job(
             except FileExistsError:
                 candidate += 1
 
-        prev_active = scope.get("active_job_id", "")
-        prev_ts = scope.get("active_updated_ts", 0.0)
-        prev_force = scope.get("force_new", False)
-        prev_last = state.get("last_job_id", "")
+        prev_active = str(scope.get("active_job_id") or "")
+        prev_ts = float(scope.get("active_updated_ts") or 0.0)
+        prev_force = bool(scope.get("force_new"))
+        prev_last = str(state.get("last_job_id") or "")
+        expected_scope_backend = "openai_local" if scope.get("target") == "qwen" else cfg.backend
+        tracks_scope_session = backend == expected_scope_backend
 
         state["next_id"] = candidate + 1
-        scope["active_job_id"] = job_id
-        scope["active_updated_ts"] = now_ts
-        scope["force_new"] = False
-        scope["workspace"] = workspace_name
-        if scope_key == "main":
-            state["last_job_id"] = job_id
+        if tracks_scope_session:
+            scope["active_job_id"] = job_id
+            scope["active_updated_ts"] = now_ts
+            scope["force_new"] = False
+            scope["workspace"] = workspace_name
+            if scope_key == "main":
+                state["last_job_id"] = job_id
         save_state_unlocked(cfg, state)
 
     cwd = cfg.workspaces[workspace_name]
@@ -1206,9 +1301,11 @@ def _spawn_job(
         "pid": None,
         "pgid": None,
         "child_pgid": None,
+        "prev_active_job_id": prev_active,
+        "prev_active_updated_ts": prev_ts,
+        "prev_last_job_id": prev_last,
     }
-    jf = job_dir / "job.json"
-    atomic_write_json(jf, job_data)
+    save_job_json(job_dir, job_data)
 
     child_env = dict(os.environ if spawn_env is None else spawn_env)
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1231,22 +1328,26 @@ def _spawn_job(
             start_new_session=True,
         )
         threading.Thread(target=proc.wait, daemon=True).start()
-        job_data["pid"] = proc.pid
-        job_data["pgid"] = proc.pid
-        atomic_write_json(jf, job_data)
+        _attach_spawned_runner_pid(job_dir, proc.pid)
     except Exception as exc:
-        job_data["status"] = "error"
-        atomic_write_json(jf, job_data)
-        with state_lock(cfg.state_dir):
-            st_rb = load_state_unlocked(cfg)
-            sc_rb = _ensure_scope_unlocked(cfg, st_rb, scope_key, topic_name)
-            sc_rb["active_job_id"] = prev_active
-            sc_rb["active_updated_ts"] = prev_ts
-            sc_rb["force_new"] = prev_force
-            if scope_key == "main":
-                st_rb["last_job_id"] = prev_last
-            save_state_unlocked(cfg, st_rb)
         safe_exc = mask_token(str(exc), cfg.bot_token)
+
+        def _mark_spawn_error(cur: dict[str, Any]) -> None:
+            cur["status"] = "error"
+            cur["error"] = safe_exc
+            cur["pid"] = None
+
+        update_job_json(job_dir, _mark_spawn_error)
+        if tracks_scope_session:
+            with state_lock(cfg.state_dir):
+                st_rb = load_state_unlocked(cfg)
+                sc_rb = _ensure_scope_unlocked(cfg, st_rb, scope_key, topic_name)
+                sc_rb["active_job_id"] = prev_active
+                sc_rb["active_updated_ts"] = prev_ts
+                sc_rb["force_new"] = prev_force
+                if scope_key == "main":
+                    st_rb["last_job_id"] = prev_last
+                save_state_unlocked(cfg, st_rb)
         return _msg(cfg, f"Failed to start job #{job_id}: {safe_exc}", f"Не удалось запустить задачу #{job_id}: {safe_exc}")
 
     preview = prompt[:150] + ("..." if len(prompt) > 150 else "") if prompt else ("(voice)" if cfg.lang == "en" else "(голосовое)")
@@ -1307,12 +1408,15 @@ def _dispatch_task(
     base_ws = str(scope.get("workspace") or cfg.default_workspace)
     base_model = str(scope.get("model") or "neon")
 
-    err, mode, ws_name, model_key, explicit_ws, prompt = _parse_inline_modifiers(
+    err, mode, ws_name, model_key, explicit_ws, explicit_mode, prompt = _parse_inline_modifiers(
         cfg, text, base_mode, base_ws, base_model
     )
     if err:
         return err
 
+    has_explicit_mode = (forced_mode is not None) or explicit_mode
+    default_scope_backend = "openai_local" if scope.get("target") == "qwen" else cfg.backend
+    chosen_backend = forced_backend or default_scope_backend
     parent_id = ""
     conv_id = ""
 
@@ -1326,58 +1430,74 @@ def _dispatch_task(
                 f"Job #{target_resume_id} is still running. Wait or use `/new <task>`.",
                 f"Задача #{target_resume_id} ещё выполняется. Дождитесь ответа или используйте `/new <задача>`.",
             )
-        if prev.get("mode") == "work" and not cfg.allow_write and forced_mode != "plan":
-            return _write_blocked_message(cfg)
+        if not has_explicit_mode:
+            if prev.get("mode") == "work" and not cfg.allow_write:
+                return _write_blocked_message(cfg)
+            if prev.get("mode") in {"plan", "work"}:
+                mode = str(prev["mode"])
         if not prev.get("conversation_id"):
             return _msg(
                 cfg,
                 f"Job #{target_resume_id} has no saved session ID. Start fresh with `/new <task>`.",
                 f"У задачи #{target_resume_id} нет сохранённой сессии. Начните новую через `/new <задача>`.",
             )
-        parent_id = target_resume_id
-        conv_id = str(prev["conversation_id"])
+        prev_backend = str(prev.get("backend") or cfg.backend)
+        if not forced_backend:
+            chosen_backend = prev_backend
+        if chosen_backend == prev_backend:
+            parent_id = target_resume_id
+            conv_id = str(prev["conversation_id"])
         if not explicit_ws and prev.get("workspace") in cfg.workspaces:
             ws_name = str(prev["workspace"])
-        if forced_mode is None and prev.get("mode") in {"plan", "work"}:
-            if prev["mode"] == "work" and not cfg.allow_write:
-                return _write_blocked_message(cfg)
-            mode = str(prev["mode"])
     elif reply_job_id and not explicit_new:
         prev = load_job(cfg, reply_job_id)
         if not prev:
             return _msg(cfg, f"Replied job #{reply_job_id} not found.", f"Задача #{reply_job_id} из ответа не найдена.")
         if _job_is_busy(prev):
             return _msg(cfg, f"Job #{reply_job_id} is still running.", f"Задача #{reply_job_id} ещё выполняется.")
-        if prev.get("mode") == "work" and not cfg.allow_write and forced_mode != "plan":
-            return _write_blocked_message(cfg)
-        if prev.get("conversation_id"):
+        if not has_explicit_mode:
+            if prev.get("mode") == "work" and not cfg.allow_write:
+                return _write_blocked_message(cfg)
+            if prev.get("mode") in {"plan", "work"}:
+                mode = str(prev["mode"])
+        prev_backend = str(prev.get("backend") or cfg.backend)
+        if not forced_backend:
+            chosen_backend = prev_backend
+        if prev.get("conversation_id") and chosen_backend == prev_backend:
             parent_id = reply_job_id
             conv_id = str(prev["conversation_id"])
-            if not explicit_ws and prev.get("workspace") in cfg.workspaces:
-                ws_name = str(prev["workspace"])
+        if not explicit_ws and prev.get("workspace") in cfg.workspaces:
+            ws_name = str(prev["workspace"])
     elif not explicit_new:
         active_id = str(scope.get("active_job_id") or "")
         if active_id:
             prev = load_job(cfg, active_id)
             if prev:
-                if _job_is_busy(prev):
-                    return _msg(
-                        cfg,
-                        f"Job #{active_id} is still running. Wait, send `/stop`, or start parallel `/new <task>`.",
-                        f"Задача #{active_id} ещё выполняется. Дождитесь ответа, отправьте `/stop` или `/new <задача>`.",
-                    )
-                is_topic = scope_key.startswith("topic:")
-                last_ts = max(float(scope.get("active_updated_ts") or 0.0), float(prev.get("finished_ts") or prev.get("created_ts") or 0.0))
-                not_expired = is_topic or cfg.auto_continue_hours <= 0 or (last_ts > 0 and (time.time() - last_ts) <= cfg.auto_continue_hours * 3600)
-                if not (explicit_ws and ws_name != prev.get("workspace")) and prev.get("conversation_id") and not_expired:
-                    if prev.get("mode") == "work" and not cfg.allow_write:
-                        parent_id = ""
-                        conv_id = ""
-                    else:
-                        parent_id = active_id
-                        conv_id = str(prev["conversation_id"])
-                        if not explicit_ws and prev.get("workspace") in cfg.workspaces:
-                            ws_name = str(prev["workspace"])
+                prev_backend = str(prev.get("backend") or cfg.backend)
+                if prev_backend == chosen_backend:
+                    if _job_is_busy(prev):
+                        return _msg(
+                            cfg,
+                            f"Job #{active_id} is still running. Wait, send `/stop`, or start parallel `/new <task>`.",
+                            f"Задача #{active_id} ещё выполняется. Дождитесь ответа, отправьте `/stop` или `/new <задача>`.",
+                        )
+                    is_topic = scope_key.startswith("topic:")
+                    last_ts = max(float(scope.get("active_updated_ts") or 0.0), float(prev.get("finished_ts") or prev.get("created_ts") or 0.0))
+                    not_expired = is_topic or cfg.auto_continue_hours <= 0 or (last_ts > 0 and (time.time() - last_ts) <= cfg.auto_continue_hours * 3600)
+                    if (
+                        prev.get("status") == "done"
+                        and not (explicit_ws and ws_name != prev.get("workspace"))
+                        and prev.get("conversation_id")
+                        and not_expired
+                    ):
+                        if prev.get("mode") == "work" and not cfg.allow_write:
+                            parent_id = ""
+                            conv_id = ""
+                        else:
+                            parent_id = active_id
+                            conv_id = str(prev["conversation_id"])
+                            if not explicit_ws and prev.get("workspace") in cfg.workspaces:
+                                ws_name = str(prev["workspace"])
 
     running = [j for j in list_all_jobs(cfg) if _job_is_busy(j)]
     if len(running) >= cfg.max_concurrent:
@@ -1392,7 +1512,6 @@ def _dispatch_task(
     if not prompt and not voice_attachments and not allow_voice_only:
         return _msg(cfg, "Please provide a task prompt or voice message.", "Напишите текст задачи или отправьте голосовое сообщение.")
 
-    chosen_backend = forced_backend or ("openai_local" if scope.get("target") == "qwen" else cfg.backend)
     return _spawn_job(
         cfg=cfg,
         scope_key=scope_key,

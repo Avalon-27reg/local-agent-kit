@@ -58,9 +58,11 @@ npx --yes github:Avalon-27reg/local-agent-kit install-systemd --dry-run
 ## Справочник CLI и коды выхода
 
 ```bash
-# Установить шаблоны сервисов systemd --user (с Restart=on-failure и RestartPreventExitStatus=78):
+# Установить шаблоны сервисов systemd --user (с Restart=on-failure и RestartPreventExitStatus=78;
+# при запуске из временного кэша npx runtime-файлы автоматически копируются в ~/.local/share/local-agent-kit или --install-dir):
 npx --yes github:Avalon-27reg/local-agent-kit install-systemd \
   --target-dir ~/.config/systemd/user \
+  --install-dir ~/.local/share/local-agent-kit \
   --env-path ~/.config/local-agent-kit/agent-kit.env
 ```
 
@@ -89,9 +91,9 @@ Local-Agent-Kit входит в открытую линейку инструме
 |---|---|---|
 | **[ShipSense](https://github.com/Avalon-27reg/shipsense)** | Zero-dependency CLI-тулкит, 66 правил продакшена, механические кодовые сторожа и 19 переносимых скиллов для ИИ-агентов | Доступен (MIT) |
 | **[ShipQueue](https://github.com/Avalon-27reg/shipqueue)** | Автономный мультимодельный харнес и очередь выката, исполняющая проверенные планы ShipSense | Доступен (MIT) |
-| **ShipBench** | Визуальный двухуровневый TypeScript-бенчмарк кодинг-моделей со скрытыми тестами, Playwright-проверкой и карточкой «было - стало» | Спутник экосистемы |
-| **Founder-Mastery** | Предпринимательский «совет директоров» (копирайтинг, GEO-видимость в ответах ИИ, менеджмент, HR, сервис, финансы) и сборка `.docx` пакета сдачи проекта | Спутник экосистемы |
-| **ShipGraphic** | Zero-dependency генератор векторных SVG, HTML и PNG-инфографик из компактного текстового DSL | Спутник экосистемы |
+| **[ShipBench](https://github.com/Avalon-27reg/ship-bench)** | Визуальный двухуровневый TypeScript-бенчмарк кодинг-моделей со скрытыми тестами, Playwright-проверкой и карточкой «было - стало» | Доступен (MIT) |
+| **[Founder-Mastery](https://github.com/Avalon-27reg/founder-mastery)** | Предпринимательский «совет директоров» (копирайтинг, GEO-видимость в ответах ИИ, менеджмент, HR, сервис, финансы) и сборка `.docx` пакета сдачи проекта | Доступен (MIT) |
+| **[ShipGraphic](https://github.com/Avalon-27reg/shipgraphic)** | Zero-dependency генератор векторных SVG, HTML и PNG-инфографик из компактного текстового DSL | Доступен (MIT) |
 | **Local-Agent-Kit** | Инфраструктурные мосты для локальных моделей vLLM/Qwen (лимит картинок CCR, прокси заголовков и мобильный Telegram-пульт с голосом) | Этот репозиторий (MIT) |
 
 ---

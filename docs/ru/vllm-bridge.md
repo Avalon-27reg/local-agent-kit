@@ -14,9 +14,9 @@
 
 | Переменная окружения | По умолчанию | Поведение |
 |---|---|---|
-| `VLLM_BRIDGE_HOST` | `127.0.0.1` | Адрес бинда (`exit 78` вне loopback без `VLLM_BRIDGE_ALLOW_REMOTE=1`) |
+| `VLLM_BRIDGE_HOST` | `127.0.0.1` | Адрес бинда (`127.0.0.1`, `::1`, `[::1]`, `localhost`; `exit 78` вне loopback без `VLLM_BRIDGE_ALLOW_REMOTE=1`) |
 | `VLLM_BRIDGE_PORT` | `8096` | Локальный TCP-порт прослушивания |
-| `VLLM_UPSTREAM_HOST` | `127.0.0.1` | Хост апстрима vLLM или `llama-proxy` |
+| `VLLM_UPSTREAM_HOST` | `127.0.0.1` | Хост апстрима vLLM или `llama-proxy` (IPv4, имя хоста или IPv6 `::1` / `[::1]` с RFC 9110 заголовком `Host: [::1]:port`) |
 | `VLLM_UPSTREAM_PORT` | `8000` | Порт апстрима vLLM или `llama-proxy` |
 | `VLLM_ENABLE_THINKING` | `passthrough` | `passthrough` (не трогать), `true` или `false` (`chat_template_kwargs.enable_thinking`) |
 | `VLLM_MIN_OUTPUT_TOKENS` | `0` | `0` = passthrough; положительное число поднимает слишком малый `max_tokens` |

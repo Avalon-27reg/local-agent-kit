@@ -22,7 +22,7 @@
 
 ## Подключение в Claude Code Router v3
 
-Выведите готовый JSON-фрагмент подключения с точным путём к файлу плагина:
+Выведите готовый JSON-фрагмент подключения с точным путём к файлу плагина (при запуске из временного кэша `npx` runtime-файлы автоматически синхронизируются в `${XDG_DATA_HOME:-~/.local/share}/local-agent-kit` или `--install-dir <dir>`, чтобы `modulePath` не зависел от очистки кэша):
 
 ```bash
 npx --yes github:Avalon-27reg/local-agent-kit print-ccr-config

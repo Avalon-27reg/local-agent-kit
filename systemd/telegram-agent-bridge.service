@@ -12,8 +12,6 @@ Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=78
 NoNewPrivileges=true
-MemoryHigh=512M
-MemoryMax=768M
 
 [Install]
 WantedBy=default.target

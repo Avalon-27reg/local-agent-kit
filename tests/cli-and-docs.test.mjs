@@ -236,6 +236,8 @@ test("print-ccr-config emits valid CCR v3 JSON and install-systemd formats Envir
       "install-systemd",
       "--target-dir",
       specialUnitOut,
+      "--install-dir",
+      specialPkgRoot,
       "--env-path",
       trickyEnvPath
     ],
@@ -360,4 +362,69 @@ test(".env.example, workspaces.example.json, README*.md, and docs/{en,ru} use --
     assert.equal(ruFence, enFence, `Code fence mismatch in ${docName}`);
     assert.equal(ruTable, enTable, `Table row mismatch in ${docName}`);
   }
+});
+
+test("ephemeral /_npx/ package path stages runtime into XDG_DATA_HOME/local-agent-kit and telegram-agent-bridge.service omits MemoryMax=768M", () => {
+  const npxPkgRoot = path.join(ws.root, "npm-cache", "_npx", "abc123", "node_modules", "local-agent-kit");
+  for (const item of ["bin", "packages", "systemd", "package.json", "LICENSE"]) {
+    fs.cpSync(path.join(REPO_ROOT, item), path.join(npxPkgRoot, item), { recursive: true });
+  }
+  const npxCliBin = path.join(npxPkgRoot, "bin", "local-agent-kit.mjs");
+  const isoXdgData = path.join(ws.root, "xdg-data");
+  const expectedStableRoot = path.join(isoXdgData, "local-agent-kit");
+
+  const ccrNpxRes = spawnSync(process.execPath, [npxCliBin, "print-ccr-config"], {
+    cwd: ws.cwd,
+    encoding: "utf8",
+    env: buildIsolatedEnv(ws, { XDG_DATA_HOME: isoXdgData })
+  });
+  assert.equal(ccrNpxRes.status, 0, ccrNpxRes.stderr);
+  const ccrSnippet = JSON.parse(ccrNpxRes.stdout);
+  const emittedModulePath = ccrSnippet.coreGatewayPlugin.modulePath;
+  assert.equal(emittedModulePath.includes("/_npx/"), false, `modulePath leaked ephemeral /_npx/: ${emittedModulePath}`);
+  assert.equal(
+    emittedModulePath,
+    path.join(expectedStableRoot, "packages", "ccr-image-cap", "ccr-image-cap.mjs")
+  );
+  assert.ok(fs.existsSync(emittedModulePath), `Expected staged modulePath on disk: ${emittedModulePath}`);
+
+  const systemdTargetDir = path.join(ws.root, "npx-systemd-units");
+  const systemdEnvPath = path.join(ws.root, "npx-agent-kit.env");
+  const sysNpxRes = spawnSync(
+    process.execPath,
+    [npxCliBin, "install-systemd", "--target-dir", systemdTargetDir, "--env-path", systemdEnvPath],
+    {
+      cwd: ws.cwd,
+      encoding: "utf8",
+      env: buildIsolatedEnv(ws, { XDG_DATA_HOME: isoXdgData })
+    }
+  );
+  assert.equal(sysNpxRes.status, 0, sysNpxRes.stderr);
+
+  const vllmUnit = fs.readFileSync(path.join(systemdTargetDir, "vllm-bridge.service"), "utf8");
+  const tgUnit = fs.readFileSync(path.join(systemdTargetDir, "telegram-agent-bridge.service"), "utf8");
+
+  assert.equal(vllmUnit.includes("/_npx/"), false, `vllm-bridge.service leaked /_npx/:\n${vllmUnit}`);
+  assert.equal(tgUnit.includes("/_npx/"), false, `telegram-agent-bridge.service leaked /_npx/:\n${tgUnit}`);
+  assert.ok(vllmUnit.includes(path.join(expectedStableRoot, "packages", "vllm-bridge", "vllm_bridge.py")));
+  assert.ok(tgUnit.includes(path.join(expectedStableRoot, "packages", "telegram-agent-bridge", "poller.py")));
+  assert.ok(fs.existsSync(path.join(expectedStableRoot, "packages", "vllm-bridge", "vllm_bridge.py")));
+  assert.ok(fs.existsSync(path.join(expectedStableRoot, "packages", "telegram-agent-bridge", "poller.py")));
+  assert.ok(fs.existsSync(path.join(expectedStableRoot, "package.json")));
+  assert.ok(fs.existsSync(path.join(expectedStableRoot, "LICENSE")));
+
+  assert.equal(tgUnit.includes("MemoryMax=768M"), false, "telegram-agent-bridge.service must not enforce MemoryMax=768M");
+  assert.equal(tgUnit.includes("MemoryHigh=512M"), false, "telegram-agent-bridge.service must not enforce MemoryHigh=512M");
+  assert.match(vllmUnit, /^MemoryMax=384M$/m);
+
+  // Explicit --install-dir from permanent repo root must also stage into custom directory
+  const customInstallDir = path.join(ws.root, "custom-install-root");
+  const customCcrRes = runCli(["print-ccr-config", "--install-dir", customInstallDir]);
+  assert.equal(customCcrRes.status, 0, customCcrRes.stderr);
+  const customCcr = JSON.parse(customCcrRes.stdout);
+  assert.equal(
+    customCcr.coreGatewayPlugin.modulePath,
+    path.join(customInstallDir, "packages", "ccr-image-cap", "ccr-image-cap.mjs")
+  );
+  assert.ok(fs.existsSync(customCcr.coreGatewayPlugin.modulePath));
 });

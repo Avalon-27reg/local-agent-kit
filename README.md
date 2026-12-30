@@ -58,9 +58,11 @@ Full bilingual module guides live in [`docs/en/`](./docs/en/) and [`docs/ru/`](.
 ## CLI Reference and Exit Codes
 
 ```bash
-# Install systemd --user service templates (with Restart=on-failure and RestartPreventExitStatus=78):
+# Install systemd --user service templates (with Restart=on-failure and RestartPreventExitStatus=78;
+# when run via ephemeral npx cache, runtime files auto-stage into ~/.local/share/local-agent-kit or --install-dir):
 npx --yes github:Avalon-27reg/local-agent-kit install-systemd \
   --target-dir ~/.config/systemd/user \
+  --install-dir ~/.local/share/local-agent-kit \
   --env-path ~/.config/local-agent-kit/agent-kit.env
 ```
 
@@ -89,9 +91,9 @@ Local-Agent-Kit is part of an open-source product line for disciplined AI-assist
 |---|---|---|
 | **[ShipSense](https://github.com/Avalon-27reg/shipsense)** | Zero-dependency CLI toolkit, 66 production field rules, mechanical code guards, and 19 portable agent skills | Live (MIT) |
 | **[ShipQueue](https://github.com/Avalon-27reg/shipqueue)** | Autonomous multi-model delivery harness and release queue executing audited ShipSense plans | Live (MIT) |
-| **ShipBench** | Visual two-tier TypeScript coding agent benchmark with hidden tests, offline Playwright verification, and Before/After scorecards | Companion toolkit |
-| **Founder-Mastery** | Non-code founder advisory board (copywriting, GEO/AI search visibility, management, HR, service operations, finance) and `.docx` handover pack | Companion toolkit |
-| **ShipGraphic** | Zero-dependency vector SVG, HTML, and PNG infographic CLI driven from a compact text DSL | Companion toolkit |
+| **[ShipBench](https://github.com/Avalon-27reg/ship-bench)** | Visual two-tier TypeScript coding agent benchmark with hidden tests, offline Playwright verification, and Before/After scorecards | Live (MIT) |
+| **[Founder-Mastery](https://github.com/Avalon-27reg/founder-mastery)** | Non-code founder advisory board (copywriting, GEO/AI search visibility, management, HR, service operations, finance) and `.docx` handover pack | Live (MIT) |
+| **[ShipGraphic](https://github.com/Avalon-27reg/shipgraphic)** | Zero-dependency vector SVG, HTML, and PNG infographic CLI driven from a compact text DSL | Live (MIT) |
 | **Local-Agent-Kit** | Infrastructure bridges for local vLLM/Qwen coding agents (multimodal image cap, header proxy, and mobile voice/thread Telegram remote) | This repository (MIT) |
 
 ---

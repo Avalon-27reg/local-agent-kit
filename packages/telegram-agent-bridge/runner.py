@@ -24,8 +24,10 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -355,6 +357,37 @@ def parse_agy_json_output(stdout_text: str) -> dict[str, Any] | None:
         return None
 
 
+def _sync_job_fields(job_dir: Path, job: dict[str, Any], updates: Mapping[str, Any]) -> dict[str, Any]:
+    job.update(updates)
+
+    def _apply(cur: dict[str, Any]) -> None:
+        cur.update(updates)
+
+    latest = bridge.update_job_json(job_dir, _apply)
+    if isinstance(latest, dict):
+        job.clear()
+        job.update(latest)
+    return job
+
+
+def _drain_pipe_chunks(stream: Any, chunks: list[str]) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            piece = stream.read(16384)
+            if not piece:
+                break
+            chunks.append(piece)
+    except (OSError, ValueError):
+        return
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            return
+
+
 def _run_managed_subprocess(
     argv: list[str],
     cwd: Path,
@@ -364,8 +397,7 @@ def _run_managed_subprocess(
     grace_sec: float,
     cancel_check_fn: Any,
 ) -> tuple[int, str, str, bool, bool]:
-    """Spawns a subprocess in its own process group and polls for completion, timeout, or cancel.flag."""
-    jf = job_dir / "job.json"
+    """Spawns a subprocess in its own process group, draining stdout/stderr concurrently while polling."""
     try:
         proc = subprocess.Popen(
             argv,
@@ -380,8 +412,14 @@ def _run_managed_subprocess(
         spawn_rc = 127 if isinstance(exc, FileNotFoundError) else 126
         return spawn_rc, "", f"Failed to execute {argv[0]!r}: {exc}", False, False
 
-    job["child_pgid"] = proc.pid
-    bridge.atomic_write_json(jf, job)
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    t_out = threading.Thread(target=_drain_pipe_chunks, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain_pipe_chunks, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    _sync_job_fields(job_dir, job, {"child_pgid": proc.pid})
 
     deadline = time.monotonic() + max(1, timeout_sec)
     timed_out = False
@@ -399,16 +437,21 @@ def _run_managed_subprocess(
                 break
             time.sleep(0.04)
 
-        out_str, err_str = proc.communicate(timeout=max(2.0, grace_sec + 1.0))
-    except subprocess.TimeoutExpired:
-        bridge.terminate_process_group(proc.pid, grace_sec=0.1)
-        out_str, err_str = proc.communicate()
+        try:
+            proc.wait(timeout=max(2.0, grace_sec + 1.0))
+        except subprocess.TimeoutExpired:
+            bridge.terminate_process_group(proc.pid, grace_sec=0.1)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                cancelled = cancelled or False
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
     finally:
-        job["child_pgid"] = None
-        bridge.atomic_write_json(jf, job)
+        _sync_job_fields(job_dir, job, {"child_pgid": None})
 
     rc = proc.returncode if proc.returncode is not None else 1
-    return rc, out_str or "", err_str or "", timed_out, cancelled
+    return rc, "".join(out_chunks), "".join(err_chunks), timed_out, cancelled
 
 
 def _build_openai_local_helper_argv(
@@ -505,17 +548,48 @@ def update_state_on_finish(
     job_id: str,
     new_cid: str,
     finished_ts: float,
+    *,
+    job_backend: str = "",
+    final_status: str = "done",
+    prev_active_job_id: str = "",
+    prev_active_updated_ts: float = 0.0,
+    prev_last_job_id: str = "",
 ) -> None:
-    if not new_cid:
-        return
+    loaded_job = bridge.load_job(cfg, job_id) if not job_backend else None
+    effective_backend = job_backend or (str(loaded_job.get("backend") or "") if loaded_job else "") or cfg.backend
+
+    restore_id = ""
+    if final_status != "done" or not new_cid:
+        if prev_active_job_id and prev_active_job_id != str(job_id):
+            prev_job = bridge.load_job(cfg, prev_active_job_id)
+            if prev_job and prev_job.get("status") == "done":
+                restore_id = prev_active_job_id
+
     with bridge.state_lock(cfg.state_dir):
         st = bridge.load_state_unlocked(cfg)
+        scopes = st.setdefault("scopes", {})
+        sc = scopes.get(scope_key)
+        expected_backend = "openai_local" if (isinstance(sc, dict) and sc.get("target") == "qwen") else cfg.backend
+        if effective_backend != expected_backend:
+            return
+
+        if final_status != "done" or not new_cid:
+            changed = False
+            if isinstance(sc, dict) and str(sc.get("active_job_id") or "") == str(job_id):
+                sc["active_job_id"] = restore_id
+                sc["active_updated_ts"] = prev_active_updated_ts if restore_id else 0.0
+                changed = True
+            if scope_key == "main" and str(st.get("last_job_id") or "") == str(job_id):
+                st["last_job_id"] = prev_last_job_id if (prev_last_job_id and prev_last_job_id != str(job_id)) else restore_id
+                changed = True
+            if changed:
+                bridge.save_state_unlocked(cfg, st)
+            return
+
         if scope_key == "main":
             cur_last = str(st.get("last_job_id") or "")
             if not cur_last or not cur_last.isdigit() or int(job_id) >= int(cur_last):
                 st["last_job_id"] = job_id
-        scopes = st.setdefault("scopes", {})
-        sc = scopes.get(scope_key)
         if isinstance(sc, dict) and not sc.get("force_new"):
             cur_act = str(sc.get("active_job_id") or "")
             if not cur_act or cur_act == job_id or (cur_act.isdigit() and int(job_id) >= int(cur_act)):
@@ -568,18 +642,46 @@ def main(argv: list[str] | None = None) -> int:
 
     job: dict[str, Any] = {}
     thread_id = ""
+    scope_key = "main"
+    backend = cfg.backend
+    prev_active_id = ""
+    prev_active_ts = 0.0
+    prev_last_id = ""
     try:
-        job = json.loads(job_file.read_text(encoding="utf-8"))
+        with bridge.job_meta_lock(job_dir):
+            job = json.loads(job_file.read_text(encoding="utf-8"))
         thread_id = str(job.get("thread_id") or "")
         scope_key = str(job.get("scope_key") or "main")
+        backend = str(job.get("backend") or cfg.backend)
+        prev_active_id = str(job.get("prev_active_job_id") or "")
+        prev_active_ts = float(job.get("prev_active_updated_ts") or 0.0)
+        prev_last_id = str(job.get("prev_last_job_id") or "")
 
         # Immediate pre-start cancellation check right after acquiring job.lock
         if is_cancelled():
-            job["status"] = "stopped"
-            job["finished_at"] = bridge.utc_now_str()
-            job["finished_ts"] = time.time()
-            job["pid"] = None
-            bridge.atomic_write_json(job_file, job)
+            stop_ts = time.time()
+            _sync_job_fields(
+                job_dir,
+                job,
+                {
+                    "status": "stopped",
+                    "finished_at": bridge.utc_now_str(),
+                    "finished_ts": stop_ts,
+                    "pid": None,
+                },
+            )
+            update_state_on_finish(
+                cfg,
+                scope_key,
+                job_id,
+                "",
+                stop_ts,
+                job_backend=backend,
+                final_status="stopped",
+                prev_active_job_id=prev_active_id,
+                prev_active_updated_ts=prev_active_ts,
+                prev_last_job_id=prev_last_id,
+            )
             msg = f"Job #{job_id} stopped before execution." if cfg.lang == "en" else f"Задача #{job_id} остановлена до запуска."
             (job_dir / "response.md").write_text(msg + "\n", encoding="utf-8")
             deliver_text_response(cfg, msg, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
@@ -593,27 +695,49 @@ def main(argv: list[str] | None = None) -> int:
                 if cfg.lang == "en"
                 else f"Задача #{job_id} заблокирована защитой раннера: режим {mode!r} требует AGENT_ALLOW_WRITE=1."
             )
-            job["status"] = "error"
-            job["finished_at"] = bridge.utc_now_str()
-            job["finished_ts"] = time.time()
-            job["pid"] = None
-            job["error"] = err_msg
-            bridge.atomic_write_json(job_file, job)
+            err_ts = time.time()
+            _sync_job_fields(
+                job_dir,
+                job,
+                {
+                    "status": "error",
+                    "finished_at": bridge.utc_now_str(),
+                    "finished_ts": err_ts,
+                    "pid": None,
+                    "error": err_msg,
+                },
+            )
+            update_state_on_finish(
+                cfg,
+                scope_key,
+                job_id,
+                "",
+                err_ts,
+                job_backend=backend,
+                final_status="error",
+                prev_active_job_id=prev_active_id,
+                prev_active_updated_ts=prev_active_ts,
+                prev_last_job_id=prev_last_id,
+            )
             (job_dir / "response.md").write_text(err_msg + "\n", encoding="utf-8")
             deliver_text_response(cfg, err_msg, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
             return bridge.EX_CONFIG
 
-        job["pid"] = os.getpid()
-        job["pgid"] = os.getpgrp()
-        job["status"] = "running"
-        job["started_at"] = bridge.utc_now_str()
-        bridge.atomic_write_json(job_file, job)
+        _sync_job_fields(
+            job_dir,
+            job,
+            {
+                "pid": os.getpid(),
+                "pgid": os.getpgrp(),
+                "status": "running",
+                "started_at": bridge.utc_now_str(),
+            },
+        )
 
         cwd = Path(str(job.get("cwd") or cfg.workspaces[cfg.default_workspace]))
         if not any(cwd.resolve() == ws.resolve() or cwd.resolve().is_relative_to(ws.resolve()) for ws in cfg.workspaces.values()):
             raise bridge.ConfigError(f"Job workspace {str(cwd)!r} is outside ALLOWED_WORKSPACES")
 
-        backend = str(job.get("backend") or cfg.backend)
         model_id = str(job.get("model_id") or "gemini-4-neon-high")
         model_label = str(job.get("model_label") or model_id)
         ws_label = str(job.get("workspace") or cwd.name)
@@ -638,10 +762,28 @@ def main(argv: list[str] | None = None) -> int:
                 cancel_check_fn=is_cancelled,
             )
             if stt_canc or is_cancelled():
-                job["status"] = "stopped"
-                job["finished_ts"] = time.time()
-                job["pid"] = None
-                bridge.atomic_write_json(job_file, job)
+                stt_stop_ts = time.time()
+                _sync_job_fields(
+                    job_dir,
+                    job,
+                    {
+                        "status": "stopped",
+                        "finished_ts": stt_stop_ts,
+                        "pid": None,
+                    },
+                )
+                update_state_on_finish(
+                    cfg,
+                    scope_key,
+                    job_id,
+                    "",
+                    stt_stop_ts,
+                    job_backend=backend,
+                    final_status="stopped",
+                    prev_active_job_id=prev_active_id,
+                    prev_active_updated_ts=prev_active_ts,
+                    prev_last_job_id=prev_last_id,
+                )
                 return 1
             stt_err_msg = ""
             if out_stt.strip():
@@ -657,22 +799,45 @@ def main(argv: list[str] | None = None) -> int:
                 stt_err_msg = (err_stt or f"STT exit {rc_stt}").strip()[:250]
 
             if voice_transcript:
-                job["voice_transcript"] = voice_transcript
                 prompt = f"{prompt}\n{voice_transcript}".strip() if prompt else voice_transcript
-                job["prompt"] = prompt
-                bridge.atomic_write_json(job_file, job)
+                _sync_job_fields(
+                    job_dir,
+                    job,
+                    {
+                        "voice_transcript": voice_transcript,
+                        "prompt": prompt,
+                    },
+                )
             elif not prompt:
                 fail_text = (
                     f"Задача #{job_id}: не удалось распознать голос ({stt_err_msg})."
                     if cfg.lang == "ru"
                     else f"Job #{job_id}: voice transcription failed ({stt_err_msg})."
                 )
-                job["status"] = "error"
-                job["error"] = fail_text
-                job["finished_at"] = bridge.utc_now_str()
-                job["finished_ts"] = time.time()
-                job["pid"] = None
-                bridge.atomic_write_json(job_file, job)
+                stt_fail_ts = time.time()
+                _sync_job_fields(
+                    job_dir,
+                    job,
+                    {
+                        "status": "error",
+                        "error": fail_text,
+                        "finished_at": bridge.utc_now_str(),
+                        "finished_ts": stt_fail_ts,
+                        "pid": None,
+                    },
+                )
+                update_state_on_finish(
+                    cfg,
+                    scope_key,
+                    job_id,
+                    "",
+                    stt_fail_ts,
+                    job_backend=backend,
+                    final_status="error",
+                    prev_active_job_id=prev_active_id,
+                    prev_active_updated_ts=prev_active_ts,
+                    prev_last_job_id=prev_last_id,
+                )
                 (job_dir / "response.md").write_text(fail_text + "\n", encoding="utf-8")
                 deliver_text_response(cfg, fail_text, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
                 return 1
@@ -762,19 +927,33 @@ def main(argv: list[str] | None = None) -> int:
             if deliver_file_attachment(cfg, fpath, thread_id=thread_id):
                 sent_paths.append(str(fpath))
 
-        job["status"] = final_status
+        final_updates: dict[str, Any] = {
+            "status": final_status,
+            "finished_at": bridge.utc_now_str(),
+            "finished_ts": finished_ts,
+            "duration_sec": elapsed,
+            "conversation_id": new_cid if final_status == "done" else conv_id,
+            "exit_code": rc,
+            "sent_files": sent_paths,
+            "child_pgid": None,
+            "pid": None,
+        }
         if final_status == "error":
-            job["error"] = body
-        job["finished_at"] = bridge.utc_now_str()
-        job["finished_ts"] = finished_ts
-        job["duration_sec"] = elapsed
-        job["conversation_id"] = new_cid
-        job["exit_code"] = rc
-        job["sent_files"] = sent_paths
-        job["pid"] = None
-        bridge.atomic_write_json(job_file, job)
+            final_updates["error"] = body
+        _sync_job_fields(job_dir, job, final_updates)
 
-        update_state_on_finish(cfg, scope_key, job_id, new_cid, finished_ts)
+        update_state_on_finish(
+            cfg,
+            scope_key,
+            job_id,
+            new_cid if final_status == "done" else "",
+            finished_ts,
+            job_backend=backend,
+            final_status=final_status,
+            prev_active_job_id=prev_active_id,
+            prev_active_updated_ts=prev_active_ts,
+            prev_last_job_id=prev_last_id,
+        )
 
         full_message = f"{header}\n\n{body}"
         deliver_text_response(cfg, full_message, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
@@ -786,14 +965,32 @@ def main(argv: list[str] | None = None) -> int:
             if cfg.lang == "ru"
             else f"Job #{job_id} failed: {safe_err}"
         )
+        exc_ts = time.time()
         if isinstance(job, dict) and job:
-            job["status"] = "error"
-            job["error"] = safe_err
-            job["finished_at"] = bridge.utc_now_str()
-            job["finished_ts"] = time.time()
-            job["child_pgid"] = None
-            job["pid"] = None
-            bridge.atomic_write_json(job_file, job)
+            _sync_job_fields(
+                job_dir,
+                job,
+                {
+                    "status": "error",
+                    "error": safe_err,
+                    "finished_at": bridge.utc_now_str(),
+                    "finished_ts": exc_ts,
+                    "child_pgid": None,
+                    "pid": None,
+                },
+            )
+        update_state_on_finish(
+            cfg,
+            scope_key,
+            job_id,
+            "",
+            exc_ts,
+            job_backend=backend,
+            final_status="error",
+            prev_active_job_id=prev_active_id,
+            prev_active_updated_ts=prev_active_ts,
+            prev_last_job_id=prev_last_id,
+        )
         (job_dir / "response.md").write_text(err_text + "\n", encoding="utf-8")
         deliver_text_response(cfg, err_text, thread_id=thread_id, out_dir=out_dir, job_id=job_id)
         return bridge.EX_CONFIG if isinstance(exc, bridge.ConfigError) else 1

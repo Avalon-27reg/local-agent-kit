@@ -58,9 +58,11 @@ Las guías detalladas bilingües se encuentran en [`docs/en/`](./docs/en/) y [`d
 ## Referencia CLI y Códigos de Salida
 
 ```bash
-# Instalar unidades systemd --user (con Restart=on-failure y RestartPreventExitStatus=78):
+# Instalar unidades systemd --user (con Restart=on-failure y RestartPreventExitStatus=78;
+# desde caché efímera de npx sincroniza automáticamente el runtime en ~/.local/share/local-agent-kit o --install-dir):
 npx --yes github:Avalon-27reg/local-agent-kit install-systemd \
   --target-dir ~/.config/systemd/user \
+  --install-dir ~/.local/share/local-agent-kit \
   --env-path ~/.config/local-agent-kit/agent-kit.env
 ```
 
@@ -89,9 +91,9 @@ Local-Agent-Kit forma parte de una línea de productos open-source para ingenier
 |---|---|---|
 | **[ShipSense](https://github.com/Avalon-27reg/shipsense)** | Toolkit CLI sin dependencias, 66 reglas de producción, guardianes mecánicos de código y 19 skills portables | Disponible (MIT) |
 | **[ShipQueue](https://github.com/Avalon-27reg/shipqueue)** | Arnés autónomo multimodelo y cola de entregas que ejecuta planes auditados de ShipSense | Disponible (MIT) |
-| **ShipBench** | Benchmark visual de dos niveles en TypeScript con tests ocultos, verificación offline en Playwright y tarjetas Before/After | Toolkit complementario |
-| **Founder-Mastery** | Consejo asesor no técnico para fundadores (copywriting, visibilidad GEO en IA, gestión, RR.HH., operaciones, finanzas) y paquete `.docx` | Toolkit complementario |
-| **ShipGraphic** | CLI sin dependencias de infografías vectoriales SVG, HTML y PNG a partir de un DSL de texto compacto | Toolkit complementario |
+| **[ShipBench](https://github.com/Avalon-27reg/ship-bench)** | Benchmark visual de dos niveles en TypeScript con tests ocultos, verificación offline en Playwright y tarjetas Before/After | Disponible (MIT) |
+| **[Founder-Mastery](https://github.com/Avalon-27reg/founder-mastery)** | Consejo asesor no técnico para fundadores (copywriting, visibilidad GEO en IA, gestión, RR.HH., operaciones, finanzas) y paquete `.docx` | Disponible (MIT) |
+| **[ShipGraphic](https://github.com/Avalon-27reg/shipgraphic)** | CLI sin dependencias de infografías vectoriales SVG, HTML y PNG a partir de un DSL de texto compacto | Disponible (MIT) |
 | **Local-Agent-Kit** | Puentes de infraestructura para agentes locales vLLM/Qwen (límite de imágenes multimodal, proxy de cabeceras y control remoto móvil en Telegram) | Este repositorio (MIT) |
 
 ---

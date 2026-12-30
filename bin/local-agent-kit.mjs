@@ -4,10 +4,10 @@
  *
  * Subcommands:
  *   doctor [--env-path <path>]
- *   print-ccr-config [--module-path <path>]
+ *   print-ccr-config [--module-path <path>] [--install-dir <dir>]
  *   vllm-bridge [args...]
  *   telegram-bridge [--transport standalone|hermes] [args...]
- *   install-systemd [--target-dir <dir>] [--env-path <path>] [--dry-run]
+ *   install-systemd [--target-dir <dir>] [--install-dir <dir>] [--env-path <path>] [--dry-run]
  *   selftest
  */
 
@@ -94,6 +94,108 @@ export function escapeSystemdExecArg(rawPath, label = "ExecStart argument") {
 
 export const escapeSystemdQuotedPath = escapeSystemdExecArg;
 
+function tryRealpath(targetPath) {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    // Fall back to lexical resolution when path does not exist yet
+    return path.resolve(targetPath);
+  }
+}
+
+function isInsideDir(childPath, parentDir) {
+  const rel = path.relative(parentDir, childPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function isEphemeralPkgRoot(pkgRoot = PKG_ROOT) {
+  const resolvedPkg = path.resolve(pkgRoot);
+  if (/(?:^|[\\/])_npx(?:[\\/]|$)/.test(resolvedPkg)) {
+    return true;
+  }
+  const rawTmp = path.resolve(os.tmpdir());
+  const realTmp = tryRealpath(rawTmp);
+  const realPkg = tryRealpath(resolvedPkg);
+  return (
+    isInsideDir(resolvedPkg, rawTmp) ||
+    isInsideDir(realPkg, rawTmp) ||
+    isInsideDir(resolvedPkg, realTmp) ||
+    isInsideDir(realPkg, realTmp)
+  );
+}
+
+export function defaultStableInstallDir() {
+  const xdgData = (process.env.XDG_DATA_HOME || "").trim();
+  const baseData = xdgData || path.join((process.env.HOME || "").trim() || os.homedir(), ".local", "share");
+  return path.resolve(baseData, "local-agent-kit");
+}
+
+function syncRuntimePackage(srcRoot, destRoot) {
+  const resolvedSrc = path.resolve(srcRoot);
+  const resolvedDest = path.resolve(destRoot);
+  if (resolvedSrc === resolvedDest) {
+    return resolvedDest;
+  }
+  if (fs.existsSync(resolvedDest) && tryRealpath(resolvedSrc) === tryRealpath(resolvedDest)) {
+    return resolvedDest;
+  }
+
+  const parentDir = path.dirname(resolvedDest);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const stageDir = fs.mkdtempSync(path.join(parentDir, `.lak-stage-${process.pid}-`));
+  const runtimeEntries = [
+    "bin",
+    "packages",
+    "systemd",
+    "package.json",
+    "LICENSE",
+    "CREDITS.md",
+    ".env.example",
+    "workspaces.example.json"
+  ];
+
+  try {
+    for (const rel of runtimeEntries) {
+      const srcItem = path.join(resolvedSrc, rel);
+      if (!fs.existsSync(srcItem)) continue;
+      const dstItem = path.join(stageDir, rel);
+      fs.cpSync(srcItem, dstItem, {
+        recursive: true,
+        filter: (srcPath) => {
+          const base = path.basename(srcPath);
+          return base !== "__pycache__" && !base.endsWith(".pyc");
+        }
+      });
+    }
+    const stagedCli = path.join(stageDir, "bin", "local-agent-kit.mjs");
+    if (fs.existsSync(stagedCli)) {
+      fs.chmodSync(stagedCli, 0o755);
+    }
+
+    if (!fs.existsSync(resolvedDest)) {
+      fs.renameSync(stageDir, resolvedDest);
+    } else {
+      const backupDir = path.join(parentDir, `.lak-backup-${process.pid}-${Date.now()}`);
+      fs.renameSync(resolvedDest, backupDir);
+      try {
+        fs.renameSync(stageDir, resolvedDest);
+      } catch (renameErr) {
+        if (!fs.existsSync(resolvedDest) && fs.existsSync(backupDir)) {
+          fs.renameSync(backupDir, resolvedDest);
+        }
+        throw renameErr;
+      }
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (fs.existsSync(stageDir)) {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+  }
+
+  return resolvedDest;
+}
+
 function checkPosixAndNode() {
   const platform = process.env.LOCAL_AGENT_KIT_TEST_PLATFORM || process.platform;
   if (platform === "win32") {
@@ -178,11 +280,11 @@ function printHelp() {
       "",
       "Subcommands:",
       "  doctor [--env-path <path>]                                  Verify POSIX runtime, Node >= 20, Python >= 3.10, and 0600 env permissions",
-      "  print-ccr-config [--module-path <path>]                     Print CCR v3 (@musistudio/claude-code-router >= 3.0) plugin JSON snippet",
+      "  print-ccr-config [--module-path <path>] [--install-dir <d>] Print CCR v3 (@musistudio/claude-code-router >= 3.0) plugin JSON snippet",
       "  vllm-bridge [args...]                                       Start HTTP/1.1 canonical-header and model-alias proxy for vLLM",
       "  telegram-bridge [--transport standalone|hermes] [args...]   Start read-only-first mobile Telegram agent remote",
-      "  install-systemd [--target-dir <dir>] [--env-path <path>] [--dry-run]",
-      "                                                              Render or install systemd --user service units",
+      "  install-systemd [--target-dir <dir>] [--install-dir <dir>] [--env-path <path>] [--dry-run]",
+      "                                                              Render or install systemd --user service units (auto-stages ephemeral npx runs)",
       "  selftest                                                    Run >= 50 offline unit & loopback tests across all 3 modules",
       "",
       "Options:",
@@ -283,6 +385,7 @@ function runDoctor(args) {
 function runPrintCcrConfig(args) {
   checkPosixAndNode();
   let customModulePath = "";
+  let installDir = "";
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === "--module-path") {
@@ -292,13 +395,25 @@ function runPrintCcrConfig(args) {
       i += 1;
     } else if (arg.startsWith("--module-path=")) {
       customModulePath = path.resolve(assertSafeCliPath(arg.slice("--module-path=".length), "--module-path"));
+    } else if (arg === "--install-dir") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) failUsage("Missing directory path after --install-dir");
+      installDir = path.resolve(assertSafeCliPath(next, "--install-dir"));
+      i += 1;
+    } else if (arg.startsWith("--install-dir=")) {
+      installDir = path.resolve(assertSafeCliPath(arg.slice("--install-dir=".length), "--install-dir"));
     } else {
       failUsage(`Unknown option for print-ccr-config: ${arg}`);
     }
   }
 
+  let runtimeRoot = PKG_ROOT;
+  if (!customModulePath && (installDir || isEphemeralPkgRoot(PKG_ROOT))) {
+    runtimeRoot = syncRuntimePackage(PKG_ROOT, installDir || defaultStableInstallDir());
+  }
+
   const modulePath =
-    customModulePath || path.join(PKG_ROOT, "packages", "ccr-image-cap", "ccr-image-cap.mjs");
+    customModulePath || path.join(runtimeRoot, "packages", "ccr-image-cap", "ccr-image-cap.mjs");
 
   const snippet = {
     target: "@musistudio/claude-code-router >= 3.0 (@the-next-ai/ai-gateway)",
@@ -379,6 +494,7 @@ function runInstallSystemd(args) {
   const xdgConfig = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
   let targetDir = path.join(xdgConfig, "systemd", "user");
   let envPath = path.join(xdgConfig, "local-agent-kit", "agent-kit.env");
+  let installDir = "";
   let dryRun = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -392,6 +508,13 @@ function runInstallSystemd(args) {
       i += 1;
     } else if (arg.startsWith("--target-dir=")) {
       targetDir = path.resolve(assertSafeCliPath(arg.slice("--target-dir=".length), "--target-dir"));
+    } else if (arg === "--install-dir") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) failUsage("Missing directory path after --install-dir");
+      installDir = path.resolve(assertSafeCliPath(next, "--install-dir"));
+      i += 1;
+    } else if (arg.startsWith("--install-dir=")) {
+      installDir = path.resolve(assertSafeCliPath(arg.slice("--install-dir=".length), "--install-dir"));
     } else {
       const parsedEnv = parseEnvPathFlag(arg, args, i);
       if (parsedEnv.matched) {
@@ -413,14 +536,18 @@ function runInstallSystemd(args) {
   const quotedPython = escapeSystemdExecBinary(pythonBin, "python executable");
   const formattedEnv = escapeSystemdEnvironmentFile(envPath, "--env-path");
 
+  const shouldStageRuntime = Boolean(installDir) || isEphemeralPkgRoot(PKG_ROOT);
+  const desiredRuntimeRoot = shouldStageRuntime ? (installDir || defaultStableInstallDir()) : PKG_ROOT;
+  const runtimeRoot = shouldStageRuntime && !dryRun ? syncRuntimePackage(PKG_ROOT, desiredRuntimeRoot) : desiredRuntimeRoot;
+
   const unitSpecs = [
     {
       unitName: "vllm-bridge.service",
-      scriptPath: path.join(PKG_ROOT, "packages", "vllm-bridge", "vllm_bridge.py")
+      scriptPath: path.join(runtimeRoot, "packages", "vllm-bridge", "vllm_bridge.py")
     },
     {
       unitName: "telegram-agent-bridge.service",
-      scriptPath: path.join(PKG_ROOT, "packages", "telegram-agent-bridge", "poller.py")
+      scriptPath: path.join(runtimeRoot, "packages", "telegram-agent-bridge", "poller.py")
     }
   ];
 

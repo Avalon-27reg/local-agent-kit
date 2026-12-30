@@ -1221,6 +1221,288 @@ class TelegramAgentBridgeTests(unittest.TestCase):
         finally:
             tg.close()
 
+    def test_27_managed_subprocess_drains_large_stdout_and_stderr_without_pipe_deadlock(self) -> None:
+        mods = import_tg_pkg()
+        runner = mods["runner"]
+        jdir = self.state_dir / "jobs" / "27"
+        (jdir / "out").mkdir(parents=True, exist_ok=True)
+        job_obj: dict[str, Any] = {"id": "27", "status": "running", "child_pgid": None}
+        (jdir / "job.json").write_text(json.dumps(job_obj), encoding="utf-8")
+
+        out_size = 300 * 1024
+        err_size = 160 * 1024
+        heavy_writer = (
+            "import sys\n"
+            f"sys.stdout.write('O' * {out_size})\n"
+            "sys.stdout.flush()\n"
+            f"sys.stderr.write('E' * {err_size})\n"
+            "sys.stderr.flush()\n"
+        )
+        t0 = time.monotonic()
+        rc, out_str, err_str, timed_out, cancelled = runner._run_managed_subprocess(
+            [sys.executable, "-B", "-c", heavy_writer],
+            cwd=self.ws_a,
+            job_dir=jdir,
+            job=job_obj,
+            timeout_sec=5,
+            grace_sec=0.25,
+            cancel_check_fn=lambda: False,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertFalse(timed_out, f"Subprocess deadlocked on >64KiB OS pipe (elapsed={elapsed:.2f}s)")
+        self.assertFalse(cancelled)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(out_str), out_size)
+        self.assertEqual(len(err_str), err_size)
+        self.assertEqual(out_str[:8], "OOOOOOOO")
+        self.assertEqual(err_str[-8:], "EEEEEEEE")
+
+    def test_28_job_meta_lock_prevents_spawn_job_from_clobbering_fast_runner_state(self) -> None:
+        mods = import_tg_pkg()
+        bridge = mods["bridge"]
+
+        # Verify bridge exposes job_meta_lock / update_job_json and preserves fast-finished or running job.json
+        self.assertTrue(hasattr(bridge, "job_meta_lock"), "bridge must expose job_meta_lock")
+        self.assertTrue(hasattr(bridge, "update_job_json"), "bridge must expose update_job_json")
+        self.assertTrue(hasattr(bridge, "_attach_spawned_runner_pid"), "bridge must expose _attach_spawned_runner_pid")
+
+        # (a) Simulate runner already completed (status='done', pid=None, conversation_id='conv-fast') before parent attaches PID
+        jdir_done = self.state_dir / "jobs" / "101"
+        (jdir_done / "out").mkdir(parents=True, exist_ok=True)
+        (jdir_done / "job.json").write_text(
+            json.dumps(
+                {
+                    "id": "101",
+                    "status": "done",
+                    "pid": None,
+                    "pgid": None,
+                    "child_pgid": None,
+                    "conversation_id": "conv-fast",
+                }
+            ),
+            encoding="utf-8",
+        )
+        bridge._attach_spawned_runner_pid(jdir_done, 99991)
+        after_done = json.loads((jdir_done / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(after_done["status"], "done")
+        self.assertIsNone(after_done["pid"])
+        self.assertEqual(after_done["conversation_id"], "conv-fast")
+        self.assertTrue((jdir_done / "job_meta.lock").is_file())
+        self.assertFalse((jdir_done / "job.lock").exists(), "bridge.py must NEVER touch job.lock")
+
+        # (b) Simulate runner already running with child_pgid=42424 before parent attaches PID
+        jdir_run = self.state_dir / "jobs" / "102"
+        (jdir_run / "out").mkdir(parents=True, exist_ok=True)
+        (jdir_run / "job.json").write_text(
+            json.dumps(
+                {
+                    "id": "102",
+                    "status": "running",
+                    "pid": 55551,
+                    "pgid": 55551,
+                    "child_pgid": 42424,
+                    "conversation_id": "",
+                }
+            ),
+            encoding="utf-8",
+        )
+        bridge._attach_spawned_runner_pid(jdir_run, 55551)
+        after_run = json.loads((jdir_run / "job.json").read_text(encoding="utf-8"))
+        self.assertEqual(after_run["status"], "running")
+        self.assertEqual(after_run["child_pgid"], 42424)
+
+    def test_29_cross_backend_q_isolation_error_guard_and_resume_inline_plan_mode(self) -> None:
+        tg = MockTelegramServer()
+        llm = MockOpenAiServer(delay_sec=0.0, reply_text="Local Qwen quick answer")
+        try:
+            mods = import_tg_pkg()
+            bridge = mods["bridge"]
+            runner = mods["runner"]
+
+            # (1) AGENT_BACKEND=agy: active agy session #1 survives /q (#2, openai_local), and /r 2 routes to openai_local
+            env = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "AGENT_BACKEND": "agy",
+                    "OPENAI_LOCAL_BASE_URL": llm.base_url,
+                    "TELEGRAM_BRIDGE_RUNNER_BIN": "/bin/true",
+                }
+            )
+            cfg_stub = bridge.load_bridge_config(env)
+
+            # Seed active agy job #1
+            ack1 = bridge.handle_owner_text(cfg_stub, "inspect main architecture")
+            self.assertIn("#1", ack1)
+            j1_file = self.state_dir / "jobs" / "1" / "job.json"
+            j1 = json.loads(j1_file.read_text(encoding="utf-8"))
+            self.assertEqual(j1["backend"], "agy")
+            j1["status"] = "done"
+            j1["conversation_id"] = "agy-session-main-1"
+            j1["finished_ts"] = time.time()
+            j1_file.write_text(json.dumps(j1), encoding="utf-8")
+            runner.update_state_on_finish(cfg_stub, "main", "1", "agy-session-main-1", j1["finished_ts"])
+
+            # Run real runner.py for /q (#2 -> openai_local)
+            env_real_runner = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "AGENT_BACKEND": "agy",
+                    "OPENAI_LOCAL_BASE_URL": llm.base_url,
+                }
+            )
+            cfg_real = bridge.load_bridge_config(env_real_runner)
+            ack2 = bridge.handle_owner_text(cfg_real, "/q quick local calculation", spawn_env=env_real_runner)
+            self.assertIn("#2", ack2)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                j2 = json.loads((self.state_dir / "jobs" / "2" / "job.json").read_text(encoding="utf-8"))
+                if j2.get("status") == "done":
+                    break
+                time.sleep(0.04)
+            j2 = json.loads((self.state_dir / "jobs" / "2" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j2["status"], "done")
+            self.assertEqual(j2["backend"], "openai_local")
+            self.assertEqual(j2["conversation_id"], "openai-branch")
+
+            # Next plain message in agy (#3) MUST continue #1 ('agy-session-main-1'), NOT 'openai-branch'!
+            ack3 = bridge.handle_owner_text(cfg_stub, "now inspect database module")
+            self.assertIn("#3", ack3)
+            j3 = json.loads((self.state_dir / "jobs" / "3" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j3["backend"], "agy")
+            self.assertEqual(j3["parent_id"], "1")
+            self.assertEqual(j3["conversation_id"], "agy-session-main-1")
+
+            # Mark #3 done, then explicitly resume /q job #2 via '/r 2 clarify formula' -> must route to openai_local!
+            j3["status"] = "done"
+            j3["conversation_id"] = "agy-session-main-3"
+            j3["finished_ts"] = time.time()
+            (self.state_dir / "jobs" / "3" / "job.json").write_text(json.dumps(j3), encoding="utf-8")
+            ack4 = bridge.handle_owner_text(cfg_stub, "/r 2 clarify formula")
+            self.assertIn("#4", ack4)
+            j4 = json.loads((self.state_dir / "jobs" / "4" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j4["backend"], "openai_local")
+            self.assertEqual(j4["parent_id"], "2")
+            self.assertEqual(j4["conversation_id"], "openai-branch")
+
+            # Error status must NOT poison active_job_id
+            failing_agy = self.root / "failing_agy.py"
+            failing_agy.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('boom\\n')\nsys.exit(1)\n", encoding="utf-8")
+            failing_agy.chmod(0o755)
+            env_fail = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "AGENT_BACKEND": "agy",
+                    "AGY_BIN": str(failing_agy),
+                }
+            )
+            cfg_fail = bridge.load_bridge_config(env_fail)
+            bridge.handle_owner_text(cfg_fail, "/new")
+            ack5 = bridge.handle_owner_text(cfg_fail, "trigger failing agy run", spawn_env=env_fail)
+            self.assertIn("#5", ack5)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                j5 = json.loads((self.state_dir / "jobs" / "5" / "job.json").read_text(encoding="utf-8"))
+                if j5.get("status") == "error":
+                    break
+                time.sleep(0.04)
+            j5 = json.loads((self.state_dir / "jobs" / "5" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j5["status"], "error")
+            st_after_err = json.loads((self.state_dir / "state.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(st_after_err["scopes"]["main"].get("active_job_id"), "5")
+
+            # (2) AGENT_ALLOW_WRITE=1: '/r <work_id> plan только посмотри' MUST run in mode='plan' without command(*) or write_file
+            env_write = self._base_env(
+                {
+                    "TELEGRAM_API_BASE": tg.api_base,
+                    "AGENT_BACKEND": "agy",
+                    "AGENT_ALLOW_WRITE": "1",
+                    "TELEGRAM_BRIDGE_RUNNER_BIN": "/bin/true",
+                }
+            )
+            cfg_write = bridge.load_bridge_config(env_write)
+            j6_dir = self.state_dir / "jobs" / "6"
+            (j6_dir / "out").mkdir(parents=True, exist_ok=True)
+            (j6_dir / "job.json").write_text(
+                json.dumps(
+                    {
+                        "id": "6",
+                        "status": "done",
+                        "backend": "agy",
+                        "mode": "work",
+                        "workspace": "alpha",
+                        "cwd": str(self.ws_a),
+                        "conversation_id": "agy-work-conv-6",
+                        "finished_ts": time.time(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ack7 = bridge.handle_owner_text(cfg_write, "/r 6 plan только посмотри")
+            self.assertIn("#7", ack7)
+            j7 = json.loads((self.state_dir / "jobs" / "7" / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(j7["mode"], "plan")
+            self.assertEqual(j7["conversation_id"], "agy-work-conv-6")
+            cmd7, settings7 = runner.build_agy_command(
+                cfg_write,
+                j7["mode"],
+                j7["model_id"],
+                Path(j7["cwd"]),
+                self.state_dir / "jobs" / "7" / "out",
+                j7["conversation_id"],
+                j7["prompt"],
+            )
+            self.assertEqual(cmd7[1:3], ["--mode", "plan"])
+            self.assertFalse(any("command(" in r for r in settings7["permissions"]["allow"]))
+            self.assertFalse(any("write_file(" in r for r in settings7["permissions"]["allow"]))
+        finally:
+            llm.close()
+            tg.close()
+
+    def test_30_get_file_prunes_heavy_and_secret_directories_via_os_walk(self) -> None:
+        from unittest import mock
+
+        mods = import_tg_pkg()
+        bridge = mods["bridge"]
+        tg = MockTelegramServer()
+        try:
+            # Create decoy matching files inside heavy directories that must be pruned before descent
+            for pruned_rel in (
+                "node_modules/pkg/quarterly_report.pdf",
+                ".venv/lib/quarterly_report.pdf",
+                ".git/objects/quarterly_report.pdf",
+            ):
+                p = self.ws_a / pruned_rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"%PDF-1.4 decoy")
+
+            legit = self.ws_a / "docs" / "quarterly_report.pdf"
+            legit.parent.mkdir(parents=True, exist_ok=True)
+            legit.write_bytes(b"%PDF-1.4 legit")
+
+            cfg = bridge.load_bridge_config(self._base_env({"TELEGRAM_API_BASE": tg.api_base}))
+            visited_roots: list[str] = []
+            real_walk = os.walk
+
+            def spy_walk(top: Any, *args: Any, **kwargs: Any):
+                for root_s, dirs, files in real_walk(top, *args, **kwargs):
+                    visited_roots.append(str(root_s))
+                    yield root_s, dirs, files
+
+            with mock.patch.object(bridge.os, "walk", side_effect=spy_walk):
+                res_found = bridge.handle_owner_text(cfg, "/get quarterly_report.pdf")
+                res_missing = bridge.handle_owner_text(cfg, "/get nonexistent_artifact_9911.pdf")
+
+            self.assertIn("quarterly_report.pdf", res_found)
+            self.assertIn("not found", res_missing.lower())
+            self.assertGreater(len(visited_roots), 0, "_handle_get_file must use os.walk instead of rglob")
+            for vr in visited_roots:
+                parts = Path(vr).parts
+                self.assertNotIn("node_modules", parts, f"os.walk descended into node_modules: {vr}")
+                self.assertNotIn(".venv", parts, f"os.walk descended into .venv: {vr}")
+                self.assertNotIn(".git", parts, f"os.walk descended into .git: {vr}")
+        finally:
+            tg.close()
+
 
 if __name__ == "__main__":
     unittest.main()

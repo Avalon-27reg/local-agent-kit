@@ -14,9 +14,9 @@ By default, `vllm-bridge` operates in **pure passthrough mode** so foreign OpenA
 
 | Environment Variable | Default | Behavior |
 |---|---|---|
-| `VLLM_BRIDGE_HOST` | `127.0.0.1` | Loopback bind address (`exit 78` if non-loopback without `VLLM_BRIDGE_ALLOW_REMOTE=1`) |
+| `VLLM_BRIDGE_HOST` | `127.0.0.1` | Loopback bind address (`127.0.0.1`, `::1`, `[::1]`, `localhost`; `exit 78` if non-loopback without `VLLM_BRIDGE_ALLOW_REMOTE=1`) |
 | `VLLM_BRIDGE_PORT` | `8096` | Local TCP listen port |
-| `VLLM_UPSTREAM_HOST` | `127.0.0.1` | Upstream vLLM or `llama-proxy` host |
+| `VLLM_UPSTREAM_HOST` | `127.0.0.1` | Upstream vLLM or `llama-proxy` host (IPv4, hostname, or IPv6 `::1` / `[::1]` with RFC 9110 `Host: [::1]:port` formatting) |
 | `VLLM_UPSTREAM_PORT` | `8000` | Upstream vLLM or `llama-proxy` port |
 | `VLLM_ENABLE_THINKING` | `passthrough` | `passthrough` (untouched), `true`, or `false` (`chat_template_kwargs.enable_thinking`) |
 | `VLLM_MIN_OUTPUT_TOKENS` | `0` | `0` = passthrough; positive integer raises smaller positive `max_tokens` requests |

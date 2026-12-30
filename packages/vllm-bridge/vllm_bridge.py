@@ -86,11 +86,27 @@ class BridgeConfig:
     slots_max_active: float = 0.0
     quiet: bool = False
 
+    def __post_init__(self) -> None:
+        self.listen_host = normalize_socket_host(self.listen_host)
+        self.upstream_host = normalize_socket_host(self.upstream_host)
 
-def is_loopback_host(host: str) -> bool:
+
+def normalize_socket_host(host: str) -> str:
     cleaned = host.strip()
     if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1]
+        return cleaned[1:-1].strip()
+    return cleaned
+
+
+def format_host_header(host: str, port: int) -> str:
+    clean = normalize_socket_host(host)
+    if ":" in clean:
+        return f"[{clean}]:{port}"
+    return f"{clean}:{port}"
+
+
+def is_loopback_host(host: str) -> bool:
+    cleaned = normalize_socket_host(host)
     if cleaned.lower() == "localhost":
         return True
     try:
@@ -191,10 +207,10 @@ def load_config_from_env(
     slots_max_active = _parse_float_env(source, "VLLM_SLOTS_MAX_ACTIVE", 0.0, 0.0)
 
     return BridgeConfig(
-        listen_host=parsed.host,
+        listen_host=normalize_socket_host(parsed.host),
         listen_port=parsed.port,
         allow_remote=parsed.allow_remote,
-        upstream_host=parsed.upstream_host,
+        upstream_host=normalize_socket_host(parsed.upstream_host),
         upstream_port=parsed.upstream_port,
         enable_thinking=thinking,
         min_output_tokens=min_tok,
@@ -568,12 +584,12 @@ async def query_slots_response(
     writer: asyncio.StreamWriter | None = None
     try:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(cfg.upstream_host, cfg.upstream_port, limit=131072),
+            asyncio.open_connection(normalize_socket_host(cfg.upstream_host), cfg.upstream_port, limit=131072),
             timeout=cfg.connect_timeout_s,
         )
         req_lines = [
             b"GET /metrics HTTP/1.1",
-            f"Host: {cfg.upstream_host}:{cfg.upstream_port}".encode("ascii"),
+            f"Host: {format_host_header(cfg.upstream_host, cfg.upstream_port)}".encode("ascii"),
             b"Connection: close",
         ]
         if authorization:
@@ -650,7 +666,7 @@ async def probe_upstream_error_response(
     timeout_s: float,
 ) -> tuple[int, bytes]:
     try:
-        conn = await asyncio.wait_for(connect_fn(host, port), timeout=timeout_s)
+        conn = await asyncio.wait_for(connect_fn(normalize_socket_host(host), port), timeout=timeout_s)
         if isinstance(conn, tuple) and len(conn) == 2 and hasattr(conn[1], "close"):
             conn[1].close()
         return 200, b""
@@ -672,7 +688,7 @@ async def probe_upstream_error_response(
 
 def build_upstream_request_bytes(req: ParsedHttpRequest, body: bytes, cfg: BridgeConfig) -> bytes:
     start_line = req.method + b" " + req.target + b" HTTP/1.1"
-    out_headers: list[bytes] = [f"Host: {cfg.upstream_host}:{cfg.upstream_port}".encode("ascii")]
+    out_headers: list[bytes] = [f"Host: {format_host_header(cfg.upstream_host, cfg.upstream_port)}".encode("ascii")]
 
     for raw_name, raw_val in req.headers:
         low = raw_name.lower()
@@ -864,7 +880,11 @@ async def handle_client(
                 if up_writer is None or up_reader is None:
                     try:
                         up_reader, up_writer = await asyncio.wait_for(
-                            asyncio.open_connection(cfg.upstream_host, cfg.upstream_port, limit=131072),
+                            asyncio.open_connection(
+                                normalize_socket_host(cfg.upstream_host),
+                                cfg.upstream_port,
+                                limit=131072,
+                            ),
                             timeout=cfg.connect_timeout_s,
                         )
                     except asyncio.TimeoutError:
@@ -944,14 +964,14 @@ async def handle_client(
 async def serve_bridge(cfg: BridgeConfig) -> None:
     server = await asyncio.start_server(
         lambda r, w: handle_client(r, w, cfg),
-        cfg.listen_host,
+        normalize_socket_host(cfg.listen_host),
         cfg.listen_port,
         limit=131072,
     )
     if not cfg.quiet:
         print(
-            f"[vllm-bridge] listening on {cfg.listen_host}:{cfg.listen_port} -> "
-            f"{cfg.upstream_host}:{cfg.upstream_port} (thinking={cfg.enable_thinking})",
+            f"[vllm-bridge] listening on {format_host_header(cfg.listen_host, cfg.listen_port)} -> "
+            f"{format_host_header(cfg.upstream_host, cfg.upstream_port)} (thinking={cfg.enable_thinking})",
             flush=True,
         )
     async with server:

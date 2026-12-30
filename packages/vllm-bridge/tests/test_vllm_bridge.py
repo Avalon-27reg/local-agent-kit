@@ -809,6 +809,123 @@ class VllmBridgeTests(unittest.TestCase):
             bridge.close()
             upstream.close()
 
+    def test_20_ipv6_loopback_bracket_normalization_and_rfc9110_host_header(self) -> None:
+        mod = load_vllm_bridge()
+        self.assertTrue(hasattr(mod, "format_host_header"), "vllm_bridge must expose format_host_header")
+        self.assertEqual(mod.format_host_header("::1", 8000), "[::1]:8000")
+        self.assertEqual(mod.format_host_header("[::1]", 8000), "[::1]:8000")
+        self.assertEqual(mod.format_host_header("127.0.0.1", 8000), "127.0.0.1:8000")
+
+        cfg = mod.load_config_from_env({"VLLM_BRIDGE_HOST": "[::1]", "VLLM_UPSTREAM_HOST": "[::1]"})
+        self.assertEqual(cfg.listen_host, "::1")
+        self.assertEqual(cfg.upstream_host, "::1")
+
+        can_bind_v6 = False
+        if socket.has_ipv6:
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                    probe.bind(("::1", 0))
+                    can_bind_v6 = True
+            except OSError:
+                can_bind_v6 = False
+
+        if not can_bind_v6:
+            return
+
+        class ThreadingHTTPServerV6(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        recorded_hosts: list[str] = []
+
+        class V6Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                recorded_hosts.append(self.headers.get("Host", ""))
+                if self.path.startswith("/metrics"):
+                    body = b"vllm:num_requests_running 0\nvllm:num_requests_waiting 0\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                body = b'{"object":"list","data":[]}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        v6_up = ThreadingHTTPServerV6(("::1", 0), V6Handler)
+        v6_up_port = int(v6_up.server_address[1])
+        v6_thread = threading.Thread(target=v6_up.serve_forever, daemon=True)
+        v6_thread.start()
+
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+            s6.bind(("::1", 0))
+            bridge_v6_port = int(s6.getsockname()[1])
+
+        env = os.environ.copy()
+        for k in list(env.keys()):
+            if k.startswith("VLLM_"):
+                del env[k]
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["VLLM_BRIDGE_HOST"] = "[::1]"
+        env["VLLM_BRIDGE_PORT"] = str(bridge_v6_port)
+        env["VLLM_UPSTREAM_HOST"] = "::1"
+        env["VLLM_UPSTREAM_PORT"] = str(v6_up_port)
+
+        proc = subprocess.Popen(
+            [sys.executable, "-B", str(BRIDGE_PATH)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = False
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                try:
+                    with socket.create_connection(("::1", bridge_v6_port), timeout=0.2):
+                        ready = True
+                        break
+                except OSError:
+                    time.sleep(0.04)
+            self.assertTrue(ready, f"vllm_bridge failed to bind [::1]:{bridge_v6_port}")
+
+            with socket.create_connection(("::1", bridge_v6_port), timeout=5.0) as client_v6:
+                client_v6.sendall(b"GET /v1/models HTTP/1.1\r\nHost: [::1]\r\n\r\n")
+                st1, _, _ = read_one_http_response(client_v6)
+                self.assertEqual(st1, 200)
+
+                client_v6.sendall(b"GET /slots HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n")
+                st2, _, _ = read_one_http_response(client_v6)
+                self.assertEqual(st2, 200)
+
+            self.assertEqual(recorded_hosts, [f"[::1]:{v6_up_port}", f"[::1]:{v6_up_port}"])
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            v6_up.shutdown()
+            v6_up.server_close()
+            v6_thread.join(timeout=3)
+
 
 if __name__ == "__main__":
     unittest.main()
